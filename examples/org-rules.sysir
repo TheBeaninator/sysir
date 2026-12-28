@@ -1,0 +1,27 @@
+// Example organization-specific custom policy rules.
+// Apply with: `sysir check --rules examples/org-rules.sysir <file.sysir|->`
+module @org_policy {
+  policy.rule @no_privileged_containers {
+    code = "ORG001",
+    match_op = "deploy.unit",
+    forbid_effect = !eff.root_op,
+    message = "services must not run privileged containers",
+    help = "remove privileged: true and drop unnecessary Linux capabilities"
+  }
+
+  policy.rule @no_docker_sock_mount {
+    code = "ORG002",
+    match_op = "deploy.unit",
+    forbid_attr_contains = "/var/run/docker.sock",
+    message = "mounting the host Docker socket is forbidden",
+    help = "use a scoped build service instead of mounting /var/run/docker.sock"
+  }
+
+  policy.rule @no_open_internet_egress {
+    code = "ORG003",
+    match_op = "deploy.unit",
+    forbid_effect = !eff.net_egress,
+    message = "workloads must not open 0.0.0.0/0 egress directly",
+    help = "route outbound traffic through an explicit cap.airlock"
+  }
+}

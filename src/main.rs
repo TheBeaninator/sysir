@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
-use sysir::{audit, impact, lift, parser, printer, verify};
+use sysir::{audit, graph, impact, lift, parser, printer, report, verify};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -24,23 +24,70 @@ fn main() -> ExitCode {
         "check" => {
             let mut path_opt: Option<&str> = None;
             let mut no_sorry = false;
-            for a in args.iter().skip(1) {
+            let mut format = "text";
+            let mut rule_paths: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
                 if a == "--no-sorry" {
                     no_sorry = true;
+                    i += 1;
+                } else if a == "--format" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --format requires text|json|sarif");
+                        return ExitCode::from(2);
+                    };
+                    format = val.as_str();
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--format=") {
+                    format = val;
+                    i += 1;
+                } else if a == "--rules" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --rules requires a <rules.sysir> path");
+                        return ExitCode::from(2);
+                    };
+                    rule_paths.push(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--rules=") {
+                    rule_paths.push(val.to_string());
+                    i += 1;
                 } else if a.starts_with('-') && a != "-" {
                     eprintln!("error: unknown check flag '{}'", a);
                     return ExitCode::from(2);
                 } else if path_opt.is_none() {
-                    path_opt = Some(a.as_str());
+                    path_opt = Some(a);
+                    i += 1;
                 } else {
                     eprintln!("error: unexpected extra argument '{}'", a);
                     return ExitCode::from(2);
                 }
             }
+            if !matches!(format, "text" | "json" | "sarif") {
+                eprintln!("error: unsupported --format '{}' (expected text, json, or sarif)", format);
+                return ExitCode::from(2);
+            }
             let Some(path) = path_opt else {
-                eprintln!("error: usage: sysir check [--no-sorry] <file.sysir>");
+                eprintln!("error: usage: sysir check [--no-sorry] [--format=text|json|sarif] [--rules <rules.sysir>] <file.sysir|->");
                 return ExitCode::from(2);
             };
+            let mut rule_modules = Vec::new();
+            for rp in &rule_paths {
+                let rsrc = match fs::read_to_string(rp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read rules '{}': {}", rp, e);
+                        return ExitCode::from(2);
+                    }
+                };
+                match parser::parse_module(&rsrc) {
+                    Ok(rm) => rule_modules.push(rm),
+                    Err(d) => {
+                        eprint!("{}", d.render(rp, &rsrc));
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             let src = if path == "-" {
                 let mut buf = String::new();
                 if let Err(e) = io::stdin().read_to_string(&mut buf) {
@@ -64,9 +111,20 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let report = verify::verify_module_with_coverage(&module);
-            let errors = report.errors();
-            for d in &report.diags {
+            let rep = verify::verify_module_with_rules(&module, &rule_modules);
+            let errors = rep.errors();
+            let failed = !errors.is_empty() || (no_sorry && !rep.sorrys.is_empty());
+
+            if format == "json" {
+                print!("{}", report::render_json(&module.name, path, &src, &rep));
+                return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
+            }
+            if format == "sarif" {
+                print!("{}", report::render_sarif(path, &src, &rep));
+                return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
+            }
+
+            for d in &rep.diags {
                 eprint!("{}", d.render(path, &src));
             }
             if !errors.is_empty() {
@@ -74,24 +132,24 @@ fn main() -> ExitCode {
                     "failed: @{} emitted {} verification error(s) (and {} sorry(s))",
                     module.name,
                     errors.len(),
-                    report.sorrys.len()
+                    rep.sorrys.len()
                 );
                 ExitCode::from(1)
-            } else if no_sorry && !report.sorrys.is_empty() {
+            } else if no_sorry && !rep.sorrys.is_empty() {
                 eprintln!(
                     "failed (--no-sorry): @{} still has {} open sorry(s) to close",
                     module.name,
-                    report.sorrys.len()
+                    rep.sorrys.len()
                 );
                 ExitCode::from(1)
             } else {
-                let active_total = report.active_passes().len();
-                let vacuous = report.vacuous_passes();
+                let active_total = rep.active_passes().len();
+                let vacuous = rep.vacuous_passes();
                 let exercised_count = active_total - vacuous.len();
-                let sorry_note = if report.sorrys.is_empty() {
+                let sorry_note = if rep.sorrys.is_empty() {
                     String::new()
                 } else {
-                    format!("; {} open sorry(s)", report.sorrys.len())
+                    format!("; {} open sorry(s)", rep.sorrys.len())
                 };
                 if vacuous.is_empty() {
                     println!(
@@ -99,7 +157,7 @@ fn main() -> ExitCode {
                         module.name,
                         exercised_count,
                         active_total,
-                        report.active_profiles.join(", "),
+                        rep.active_profiles.join(", "),
                         sorry_note
                     );
                 } else {
@@ -110,7 +168,7 @@ fn main() -> ExitCode {
                         active_total,
                         vacuous.len(),
                         vacuous.join(", "),
-                        report.active_profiles.join(", "),
+                        rep.active_profiles.join(", "),
                         sorry_note
                     );
                 }
@@ -327,11 +385,37 @@ fn main() -> ExitCode {
             }
         }
         "lift" => {
-            let Some(dir) = args.get(1) else {
-                eprintln!("error: usage: sysir lift <repo_dir>");
+            let mut dir_opt: Option<&str> = None;
+            let mut excludes: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--exclude" {
+                    if let Some(val) = args.get(i + 1) {
+                        excludes.push(val.clone());
+                        i += 2;
+                    } else {
+                        eprintln!("error: --exclude requires a path argument");
+                        return ExitCode::from(2);
+                    }
+                } else if let Some(val) = args[i].strip_prefix("--exclude=") {
+                    excludes.push(val.to_string());
+                    i += 1;
+                } else if args[i].starts_with('-') {
+                    eprintln!("error: unknown lift flag '{}'", args[i]);
+                    return ExitCode::from(2);
+                } else if dir_opt.is_none() {
+                    dir_opt = Some(args[i].as_str());
+                    i += 1;
+                } else {
+                    eprintln!("error: unexpected extra argument '{}'", args[i]);
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(dir) = dir_opt else {
+                eprintln!("error: usage: sysir lift [--exclude <path>]... <repo_dir>");
                 return ExitCode::from(2);
             };
-            match lift::lift_directory(Path::new(dir)) {
+            match lift::lift_directory_with_excludes(Path::new(dir), &excludes) {
                 Ok(m) => {
                     print!("{}", printer::print_module(&m));
                     ExitCode::SUCCESS
@@ -339,6 +423,72 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("error: lift failed: {}", e);
                     ExitCode::from(2)
+                }
+            }
+        }
+        "graph" => {
+            let mut path_opt: Option<&str> = None;
+            let mut format = "mermaid";
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--format" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --format requires mermaid|dot");
+                        return ExitCode::from(2);
+                    };
+                    format = val.as_str();
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--format=") {
+                    format = val;
+                    i += 1;
+                } else if a.starts_with('-') && a != "-" {
+                    eprintln!("error: unknown graph flag '{}'", a);
+                    return ExitCode::from(2);
+                } else if path_opt.is_none() {
+                    path_opt = Some(a);
+                    i += 1;
+                } else {
+                    eprintln!("error: unexpected extra argument '{}'", a);
+                    return ExitCode::from(2);
+                }
+            }
+            if !matches!(format, "mermaid" | "dot") {
+                eprintln!("error: unsupported graph --format '{}' (expected mermaid or dot)", format);
+                return ExitCode::from(2);
+            }
+            let Some(path) = path_opt else {
+                eprintln!("error: usage: sysir graph [--format=mermaid|dot] <file.sysir|->");
+                return ExitCode::from(2);
+            };
+            let src = if path == "-" {
+                let mut buf = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read stdin: {}", e);
+                    return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {}", path, e);
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            match parser::parse_module(&src) {
+                Ok(m) => {
+                    if format == "dot" {
+                        print!("{}", graph::render_dot(&m));
+                    } else {
+                        print!("{}", graph::render_mermaid(&m));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    eprint!("{}", d.render(path, &src));
+                    ExitCode::from(1)
                 }
             }
         }
@@ -416,14 +566,15 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "sysir — standalone parser, formatter, verifier, impact analyzer, and live auditor for SysIR\n\n\
+        "sysir — standalone parser, formatter, verifier, impact analyzer, graph exporter, and live auditor for SysIR\n\n\
          USAGE:\n  \
-           sysir check [--no-sorry] <file.sysir | ->                 Parse and run active verification passes\n  \
-           sysir lift <repo_dir>                                     Extract canonical .sysir from systemd, NFS, YAML, and Rust files\n  \
-           sysir audit <file.sysir> --probe <p.json> --layout <l.json>  Reconcile spec against live probe/layout\n  \
-           sysir impact <old.sysir> <new.sysir>                      Show change impact, consumers, sorry delta, and verify\n  \
-           sysir fmt <file.sysir>                                    Print canonical SSA SysIR\n  \
-           sysir passes                                              List all built-in verification passes\n  \
-           sysir dump-ast <file.sysir>                               Dump parsed AST"
+           sysir check [--no-sorry] [--format=text|json|sarif] [--rules <r.sysir>] <file|->  Verify IR\n  \
+           sysir lift [--exclude <path>]... <repo_dir>                                      Lift systemd/NFS/TF/Compose/K8s/Rust to .sysir\n  \
+           sysir graph [--format=mermaid|dot] <file.sysir | ->                              Export topology & SSA dependency graph\n  \
+           sysir audit <file.sysir> --probe <p.json> --layout <l.json>                      Reconcile spec against live probe/layout\n  \
+           sysir impact <old.sysir> <new.sysir>                                             Show change impact, consumers, sorry delta\n  \
+           sysir fmt <file.sysir | ->                                                       Print canonical SSA SysIR\n  \
+           sysir passes                                                                     List all built-in verification passes\n  \
+           sysir dump-ast <file.sysir | ->                                                  Dump parsed AST"
     );
 }

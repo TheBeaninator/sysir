@@ -1,0 +1,7 @@
+services:
+  ci_runner:
+    image: alpine:3.20
+    # Violates ORG001 (privileged) and ORG002 (docker.sock bind mount)
+    privileged: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

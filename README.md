@@ -63,15 +63,27 @@ Bolting policy linters (like OPA/Conftest) onto JSON plan output still only insp
 
 **SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/Kubernetes/systemd as lowering backends; SysIR is the typed IR that proves cross-layer architectural consistency (SSA taint, linear holds/debts, region effect sealing, closed capability sets, transitive impact) *before* anything deploys, and pairs with `build.rs` codegen, contract tests, and live `audit` to bind runtime truth.
 
-SysIR separates its **general compiler core** (`core` profile + SSA/linear/effect/impact/`sorry` engine) from **built-in domain profile packs** (`storage-net`, `hpc-rdma`, `ops-resilience`, `ai-agents`). User-defined dialects and passes are on the roadmap.
+SysIR separates its **general compiler core** (`core` profile + SSA/linear/effect/impact/`sorry` engine + user-defined `policy.rule` checks) from **built-in domain profile packs** (`storage-net`, `hpc-rdma`, `ops-resilience`, `ai-agents`).
 
 ---
 
 ## Usage
 
 ```bash
-# Experimental heuristic bootstrapper: lift systemd, NFS exports, K8s hostPath YAML, and Rust into SysIR
-cargo run -- lift examples/sample-repo | cargo run -- check -
+# Experimental heuristic bootstrapper: lift systemd, NFS exports, Terraform HCL, Compose, K8s hostPath, and Rust
+cargo run -- lift examples/sample-repo | cargo run -- check --rules examples/org-rules.sysir -
+
+# Self-hosting check on SysIR itself (and `.sysirignore`-aware self-lift)
+cargo run -- check --no-sorry sysir.sysir
+cargo run -- lift . | cargo run -- check -
+
+# GitHub Code Scanning SARIF or structured JSON output
+cargo run -- check --format=sarif examples/cluster-v1-legacy.sysir
+cargo run -- check --format=json examples/cloud-agent-platform.sysir
+
+# Export topology & SSA dependency graph (Mermaid or Graphviz DOT)
+cargo run -- graph --format=mermaid examples/cloud-agent-platform.sysir
+cargo run -- graph --format=dot examples/cluster-v2-clean.sysir
 
 # Cloud VPC + AI agent platform (profiles = [core, ai-agents], 10/10 passes exercised)
 cargo run -- check --no-sorry examples/cloud-agent-platform.sysir

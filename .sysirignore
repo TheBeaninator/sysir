@@ -1,0 +1,2 @@
+# Intentionally broken fixture repositories excluded from `sysir lift .`
+examples/sample-repo

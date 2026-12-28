@@ -1,11 +1,13 @@
 pub mod ast;
 pub mod audit;
+pub mod graph;
 pub mod impact;
 pub mod json;
 pub mod lexer;
 pub mod lift;
 pub mod parser;
 pub mod printer;
+pub mod report;
 pub mod span;
 pub mod verify;
 

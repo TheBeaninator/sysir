@@ -1,5 +1,5 @@
 use std::path::Path;
-use sysir::{audit, check_source, impact, lift, parser, printer, verify};
+use sysir::{audit, check_source, graph, impact, json, lift, parser, printer, report, verify};
 
 const CLOUD_AGENT: &str = include_str!("../examples/cloud-agent-platform.sysir");
 const CLUSTER_V1_LEGACY: &str = include_str!("../examples/cluster-v1-legacy.sysir");
@@ -383,4 +383,66 @@ module @bad {
 "#,
         "E010",
     );
+}
+
+#[test]
+fn self_hosting_json_sarif_graph_and_custom_policy_rules() {
+    // 1. Self-hosting sysir.sysir passes cleanly with 0 errors and 0 sorrys
+    let self_spec = include_str!("../sysir.sysir");
+    let self_mod = parser::parse_module(self_spec).expect("sysir.sysir should parse");
+    let self_rep = verify::verify_module_with_coverage(&self_mod);
+    assert!(self_rep.errors().is_empty(), "sysir.sysir errors: {:#?}", self_rep.errors());
+    assert!(self_rep.sorrys.is_empty());
+
+    // 2. Self-lift on repo root respects .sysirignore and canonicalizes `.` to `@sysir`
+    let lifted_root = lift::lift_directory(Path::new(".")).expect("lift . should succeed");
+    assert_eq!(lifted_root.name, "sysir");
+    assert!(verify::verify_module(&lifted_root).is_empty());
+
+    // 3. JSON and SARIF outputs parse as valid JSON and carry expected fields
+    let legacy = parser::parse_module(CLUSTER_V1_LEGACY).unwrap();
+    let legacy_rep = verify::verify_module_with_coverage(&legacy);
+    let json_out = report::render_json(&legacy.name, "legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep);
+    let parsed_json = json::parse_json(&json_out).expect("render_json must emit valid JSON");
+    assert_eq!(parsed_json.get("sorry_count").and_then(|v| v.as_f64()), Some(8.0));
+
+    let sarif_out = report::render_sarif("legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep);
+    let parsed_sarif = json::parse_json(&sarif_out).expect("render_sarif must emit valid JSON");
+    assert_eq!(parsed_sarif.get("version").and_then(|v| v.as_str()), Some("2.1.0"));
+
+    // 4. Mermaid and Graphviz DOT graph exporters render regions, edges, and [sorry] markers
+    let mermaid = graph::render_mermaid(&legacy);
+    assert!(mermaid.starts_with("flowchart LR\n"));
+    assert!(mermaid.contains("subgraph ") && mermaid.contains("[sorry]") && mermaid.contains("-->"));
+    let dot = graph::render_dot(&legacy);
+    assert!(dot.starts_with("digraph cluster_v1_legacy"));
+    assert!(dot.contains("subgraph cluster_") && dot.contains("->"));
+
+    // 5. Terraform + Docker Compose lift + user-defined `policy.rule` (--rules)
+    let rules_src = include_str!("../examples/org-rules.sysir");
+    let rules_mod = parser::parse_module(rules_src).expect("org-rules.sysir should parse");
+    let sample_lifted = lift::lift_directory(Path::new("examples/sample-repo")).unwrap();
+    let rep_with_rules = verify::verify_module_with_rules(&sample_lifted, &[rules_mod]);
+    let rule_codes: Vec<&str> = rep_with_rules.errors().iter().map(|d| d.code.as_str()).collect();
+    for expected in ["ORG001", "ORG002", "ORG003"] {
+        assert!(
+            rule_codes.contains(&expected),
+            "expected custom rule {}, got {:?}",
+            expected,
+            rule_codes
+        );
+    }
+
+    // Custom policy.rule violations can also be discharged via op-scoped `sorry`
+    let with_sorry = r#"
+module @demo {
+  policy.rule @no_root { code = "ORG001", match_op = "deploy.unit", forbid_effect = !eff.root_op, message = "no root" }
+  deploy.unit @legacy_runner { effects = [!eff.root_op], sorry = { code = "ORG001", reason = "migrating off privileged", ticket = "OPS-9" } }
+}
+"#;
+    let m = parser::parse_module(with_sorry).unwrap();
+    let r = verify::verify_module_with_coverage(&m);
+    assert!(r.errors().is_empty());
+    assert_eq!(r.sorrys.len(), 1);
+    assert_eq!(r.sorrys[0].code, "ORG001");
 }

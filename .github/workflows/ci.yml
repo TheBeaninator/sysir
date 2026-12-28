@@ -1,0 +1,27 @@
+name: SysIR CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Rust test suite
+        run: cargo test
+
+      - name: Self-host verify (sysir.sysir)
+        run: cargo run -- check --no-sorry sysir.sysir
+
+      - name: Verify clean example specs
+        run: |
+          cargo run -- check --no-sorry examples/cloud-agent-platform.sysir
+          cargo run -- check --no-sorry examples/cluster-v2-clean.sysir
+          cargo run -- check --no-sorry examples/bio-lab.sysir
+
+      - name: Self-lift check (respecting .sysirignore)
+        run: cargo run -- lift . | cargo run -- check -

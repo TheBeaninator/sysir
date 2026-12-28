@@ -12,8 +12,28 @@ use crate::span::Span;
 /// modifying application code. Only emits attributes directly observed in source — never
 /// fabricates unverified security guarantees.
 pub fn lift_directory(root: &Path) -> Result<Module, String> {
+    lift_directory_with_excludes(root, &[])
+}
+
+/// Lift a directory into canonical SysIR while skipping `.sysirignore` entries and explicit `excludes`.
+pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<Module, String> {
+    let mut ignore_patterns: Vec<String> = excludes
+        .iter()
+        .map(|s| s.trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ignore_file = root.join(".sysirignore");
+    if let Ok(raw) = fs::read_to_string(&ignore_file) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                ignore_patterns.push(t.trim_matches('/').to_string());
+            }
+        }
+    }
+
     let mut files = Vec::new();
-    collect_files(root, &mut files)?;
+    collect_files(root, root, &ignore_patterns, &mut files)?;
     files.sort();
 
     let mut profiles: BTreeSet<&'static str> = BTreeSet::new();
@@ -55,13 +75,27 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
         }
     }
 
-    // Pass 4: Kubernetes / Compose YAML -> hostPath mounts
+    // Pass 4: Kubernetes / Docker Compose YAML -> hostPath / bind mounts / privileged
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "yaml" || ext == "yml" {
             let content =
                 fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-            lift_yaml_workloads(path, &content, &mut ops, &mut used_syms);
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.contains("compose") {
+                lift_docker_compose(path, &content, &mut ops, &mut used_syms);
+            } else {
+                lift_yaml_workloads(path, &content, &mut ops, &mut used_syms);
+            }
+        }
+    }
+
+    // Pass 4b: Terraform HCL (*.tf) -> aws_security_group egress, aws_s3_bucket / aws_ebs_volume
+    for path in &files {
+        if path.extension().and_then(|e| e.to_str()) == Some("tf") {
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            lift_terraform_hcl(&content, &mut ops, &mut used_syms, &mut profiles);
         }
     }
 
@@ -74,8 +108,10 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
         }
     }
 
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mod_name = sanitize_ident(
-        root.file_name()
+        canon
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("lifted_repo"),
     );
@@ -97,7 +133,12 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
     })
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    ignores: &[String],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let entries =
         fs::read_dir(dir).map_err(|e| format!("failed to read '{}': {}", dir.display(), e))?;
     for entry in entries {
@@ -108,8 +149,19 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         if name_str == ".git" || name_str == "target" || name_str == "node_modules" {
             continue;
         }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if ignores
+            .iter()
+            .any(|ig| rel == *ig || rel.starts_with(&format!("{}/", ig)) || name_str == *ig)
+        {
+            continue;
+        }
         if path.is_dir() {
-            collect_files(&path, out)?;
+            collect_files(root, &path, ignores, out)?;
         } else if path.is_file() {
             out.push(path);
         }
@@ -365,6 +417,203 @@ fn lift_yaml_workloads(
             region: vec![],
             span: Span::default(),
         });
+    }
+}
+
+fn lift_docker_compose(
+    _path: &Path,
+    content: &str,
+    ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
+) {
+    let mut in_services = false;
+    let mut services_indent: usize = 0;
+    let mut current_svc: Option<(String, usize, Vec<String>, bool)> = None;
+    let mut in_volumes = false;
+
+    let flush_svc = |svc: Option<(String, usize, Vec<String>, bool)>,
+                     ops: &mut Vec<Op>,
+                     used_syms: &mut BTreeSet<String>| {
+        if let Some((name, _, mounts, privileged)) = svc {
+            let mut attrs = Vec::new();
+            if !mounts.is_empty() {
+                attrs.push(Attr {
+                    key: "mounts".into(),
+                    value: AttrValue::List(mounts.into_iter().map(AttrValue::Str).collect()),
+                    span: Span::default(),
+                });
+            }
+            if privileged {
+                attrs.push(Attr {
+                    key: "effects".into(),
+                    value: AttrValue::List(vec![AttrValue::Type(TypeExpr::Named {
+                        dialect: "eff".into(),
+                        name: "root_op".into(),
+                        args: vec![],
+                    })]),
+                    span: Span::default(),
+                });
+            }
+            let sym = unique_sym(used_syms, &format!("compose_{}", name));
+            ops.push(Op {
+                results: vec![],
+                dialect: "deploy".into(),
+                name: "unit".into(),
+                symbol: Some(sym),
+                operands: vec![],
+                attrs,
+                type_sig: None,
+                region: vec![],
+                span: Span::default(),
+            });
+        }
+    };
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if trimmed == "services:" {
+            in_services = true;
+            services_indent = indent;
+            continue;
+        }
+        if !in_services {
+            continue;
+        }
+        if indent <= services_indent && trimmed.ends_with(':') {
+            flush_svc(current_svc.take(), ops, used_syms);
+            in_services = false;
+            continue;
+        }
+        // Service header (direct child of `services:`)
+        let is_new_svc = match &current_svc {
+            None => trimmed.ends_with(':') && !trimmed.starts_with('-'),
+            Some((_, svc_indent, _, _)) => {
+                indent == *svc_indent && trimmed.ends_with(':') && !trimmed.starts_with('-')
+            }
+        };
+        if is_new_svc {
+            flush_svc(current_svc.take(), ops, used_syms);
+            let svc_name = trimmed.trim_end_matches(':').trim().to_string();
+            current_svc = Some((svc_name, indent, Vec::new(), false));
+            in_volumes = false;
+            continue;
+        }
+        if let Some((_, _, ref mut mounts, ref mut privileged)) = current_svc {
+            if trimmed == "volumes:" {
+                in_volumes = true;
+            } else if trimmed == "privileged: true" {
+                *privileged = true;
+                in_volumes = false;
+            } else if in_volumes && trimmed.starts_with('-') {
+                let spec = trimmed.trim_start_matches('-').trim().trim_matches('"').trim_matches('\'');
+                let host = spec.split(':').next().unwrap_or("");
+                if host.starts_with('/') {
+                    mounts.push(host.to_string());
+                }
+            } else if trimmed.ends_with(':') {
+                in_volumes = false;
+            }
+        }
+    }
+    flush_svc(current_svc.take(), ops, used_syms);
+}
+
+fn lift_terraform_hcl(
+    content: &str,
+    ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
+    profiles: &mut BTreeSet<&'static str>,
+) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if let Some(rest) = t.strip_prefix("resource ") {
+            let quoted: Vec<&str> = rest
+                .split('"')
+                .enumerate()
+                .filter_map(|(idx, part)| if idx % 2 == 1 { Some(part) } else { None })
+                .collect();
+            if quoted.len() >= 2 {
+                let res_type = quoted[0];
+                let res_name = quoted[1];
+                // Collect brace-balanced block body
+                let mut depth: i32 = t.matches('{').count() as i32 - t.matches('}').count() as i32;
+                let mut body = String::new();
+                i += 1;
+                while i < lines.len() && depth > 0 {
+                    let l = lines[i];
+                    let stripped = l.split('#').next().unwrap_or("").split("//").next().unwrap_or("");
+                    depth += stripped.matches('{').count() as i32 - stripped.matches('}').count() as i32;
+                    body.push_str(stripped);
+                    body.push('\n');
+                    i += 1;
+                }
+
+                match res_type {
+                    "aws_security_group" | "google_compute_firewall" => {
+                        let open_egress = body.contains("egress")
+                            && (body.contains("0.0.0.0/0") || body.contains("::/0"));
+                        if open_egress {
+                            let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
+                            ops.push(Op {
+                                results: vec![],
+                                dialect: "deploy".into(),
+                                name: "unit".into(),
+                                symbol: Some(sym),
+                                operands: vec![],
+                                attrs: vec![Attr {
+                                    key: "effects".into(),
+                                    value: AttrValue::List(vec![AttrValue::Type(TypeExpr::Named {
+                                        dialect: "eff".into(),
+                                        name: "net_egress".into(),
+                                        args: vec![],
+                                    })]),
+                                    span: Span::default(),
+                                }],
+                                type_sig: None,
+                                region: vec![],
+                                span: Span::default(),
+                            });
+                        }
+                    }
+                    "aws_s3_bucket" | "aws_ebs_volume" | "google_storage_bucket" => {
+                        profiles.insert("storage-net");
+                        let is_cold = body.contains("GLACIER")
+                            || body.contains("ARCHIVE")
+                            || res_name.contains("archive")
+                            || res_name.contains("cold");
+                        let tier = if is_cold { "cold" } else { "stage" };
+                        let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
+                        ops.push(Op {
+                            results: vec![sym.clone()],
+                            dialect: "tier".into(),
+                            name: "vol".into(),
+                            symbol: Some(sym),
+                            operands: vec![],
+                            attrs: vec![attr_ident("tier", tier), attr_bool("removable", is_cold)],
+                            type_sig: Some(TypeSig {
+                                input: TypeExpr::Named {
+                                    dialect: "tier".into(),
+                                    name: "vol".into(),
+                                    args: vec![TypeArg::Ident(tier.into())],
+                                },
+                                output: None,
+                            }),
+                            region: vec![],
+                            span: Span::default(),
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        i += 1;
     }
 }
 

@@ -220,6 +220,7 @@ fn is_known_op(dialect: &str, name: &str) -> bool {
             | ("ctrl", "engine" | "daemon" | "detector" | "quarantine" | "router" | "window_open" | "window_release" | "window_swap")
             | ("work", "tracker" | "runtime" | "agent" | "warning" | "review" | "adapter_pool")
             | ("tool", "provider" | "def" | "hoist")
+            | ("policy", "rule")
     )
 }
 
@@ -295,6 +296,19 @@ fn is_known_attr(dialect: &str, name: &str, key: &str) -> bool {
                 | "kernel_openat2_no_symlinks"
         ),
         ("tool", "hoist") => matches!(key, "from" | "filter_at" | "refusal_breaker" | "hardcoded_tools"),
+        ("policy", "rule") => matches!(
+            key,
+            "code"
+                | "match_op"
+                | "forbid_effect"
+                | "forbid_effects"
+                | "require_attr"
+                | "require_attrs"
+                | "forbid_attr"
+                | "forbid_attr_contains"
+                | "message"
+                | "help"
+        ),
         _ => true,
     }
 }
@@ -891,6 +905,12 @@ pub fn verify_module(m: &Module) -> Vec<Diagnostic> {
 }
 
 pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
+    verify_module_with_rules(m, &[])
+}
+
+/// Verify `m` against all active built-in passes plus any user-defined `policy.rule` ops
+/// declared inside `m` or in external `rule_modules` (`sysir check --rules <file.sysir>`).
+pub fn verify_module_with_rules(m: &Module, rule_modules: &[Module]) -> VerifyReport {
     let mut diags = Vec::new();
     let mut exercised: BTreeMap<&'static str, usize> = BTreeMap::new();
     for p in PASSES {
@@ -991,6 +1011,16 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
                 }
             }
         }
+    }
+
+    // User-defined declarative `policy.rule` passes (from `m` and any `--rules` modules)
+    let mut rules: Vec<PolicyRule> = Vec::new();
+    collect_policy_rules(&m.ops, &mut rules);
+    for rm in rule_modules {
+        collect_policy_rules(&rm.ops, &mut rules);
+    }
+    if !rules.is_empty() {
+        check_policy_rules(&m.ops, &rules, &mut diags);
     }
 
     // Apply Lean-style op-scoped `sorry` declarations
@@ -2299,5 +2329,150 @@ fn check_linear_region(
             );
         }
         st.consumed_holds.remove(&hold);
+    }
+}
+
+struct PolicyRule {
+    name: String,
+    code: String,
+    match_op: String,
+    forbid_effects: Vec<TypeExpr>,
+    require_attrs: Vec<String>,
+    forbid_attr: Option<String>,
+    forbid_attr_contains: Option<String>,
+    message: String,
+    help: Option<String>,
+}
+
+fn collect_policy_rules(ops: &[Op], out: &mut Vec<PolicyRule>) {
+    for op in ops {
+        if op.dialect == "policy" && op.name == "rule" {
+            let name = op.symbol.clone().unwrap_or_else(|| "custom-rule".into());
+            let code = op
+                .attr("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("POL001")
+                .to_string();
+            let match_op = op
+                .attr("match_op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*")
+                .to_string();
+            let mut forbid_effects = Vec::new();
+            if let Some(t) = op.attr("forbid_effect").and_then(|v| v.as_type()) {
+                forbid_effects.push(t.clone());
+            }
+            if let Some(list) = op.attr("forbid_effects").and_then(|v| v.as_list()) {
+                for item in list {
+                    if let Some(t) = item.as_type() {
+                        forbid_effects.push(t.clone());
+                    }
+                }
+            }
+            let mut require_attrs = Vec::new();
+            if let Some(a) = op.attr("require_attr").and_then(|v| v.as_str()) {
+                require_attrs.push(a.to_string());
+            }
+            if let Some(list) = op.attr("require_attrs").and_then(|v| v.as_list()) {
+                for item in list {
+                    if let Some(a) = item.as_str() {
+                        require_attrs.push(a.to_string());
+                    }
+                }
+            }
+            let forbid_attr = op.attr("forbid_attr").and_then(|v| v.as_str()).map(String::from);
+            let forbid_attr_contains = op
+                .attr("forbid_attr_contains")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let message = op
+                .attr("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("custom policy.rule violation")
+                .to_string();
+            let help = op.attr("help").and_then(|v| v.as_str()).map(String::from);
+
+            out.push(PolicyRule {
+                name,
+                code,
+                match_op,
+                forbid_effects,
+                require_attrs,
+                forbid_attr,
+                forbid_attr_contains,
+                message,
+                help,
+            });
+        }
+        if !op.region.is_empty() {
+            collect_policy_rules(&op.region, out);
+        }
+    }
+}
+
+fn rule_matches_op(pattern: &str, op: &Op) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(dial) = pattern.strip_suffix(".*") {
+        return op.dialect == dial;
+    }
+    op.full_name() == pattern
+}
+
+fn check_policy_rules(ops: &[Op], rules: &[PolicyRule], diags: &mut Vec<Diagnostic>) {
+    for op in ops {
+        if !(op.dialect == "policy" && op.name == "rule") {
+            let (effs, caps) = extract_effects_and_caps(op);
+            for rule in rules {
+                if !rule_matches_op(&rule.match_op, op) {
+                    continue;
+                }
+                let mut violated = false;
+                for forbidden in &rule.forbid_effects {
+                    if effs.iter().any(|e| type_matches_forbidden(e, forbidden))
+                        || caps.iter().any(|c| type_matches_forbidden(c, forbidden))
+                    {
+                        violated = true;
+                    }
+                }
+                for req in &rule.require_attrs {
+                    if op.attr(req).is_none() {
+                        violated = true;
+                    }
+                }
+                if let Some(fa) = &rule.forbid_attr {
+                    if op.attr(fa).is_some() {
+                        violated = true;
+                    }
+                }
+                if let Some(substr) = &rule.forbid_attr_contains {
+                    let needles = vec![substr.clone()];
+                    if op.attrs.iter().any(|a| a.key != "sorry" && attr_contains_prefix(&a.value, &needles)) {
+                        violated = true;
+                    }
+                }
+                if violated {
+                    let mut d = Diagnostic::error(
+                        rule.code.clone(),
+                        format!("policy:{}", rule.name),
+                        format!(
+                            "{} ({}): {}",
+                            op.full_name(),
+                            op.symbol.as_deref().unwrap_or("unnamed"),
+                            rule.message
+                        ),
+                        op.span,
+                    );
+                    if let Some(h) = &rule.help {
+                        d = d.with_help(h.clone());
+                    }
+                    diags.push(d);
+                }
+            }
+        }
+        if !op.region.is_empty() {
+            check_policy_rules(&op.region, rules, diags);
+        }
     }
 }

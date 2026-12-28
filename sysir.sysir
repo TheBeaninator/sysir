@@ -1,0 +1,23 @@
+// Self-hosting SysIR architecture specification for the `sysir` CLI itself.
+// Proves that `sysir` operates strictly offline with a closed command surface
+// and zero outbound network, shell, or fileless-exec capabilities.
+module @sysir_self { profiles = ["core"] } {
+  cap.region @offline_compiler { egress = none, threat_model = "untrusted_inputs" } {
+    %cli_ops = cap.closed_set @cli_commands {
+      ops = [check, impact, audit, lift, graph, fmt, passes]
+    }
+
+    ctrl.daemon @sysir_cli {
+      root_set = %cli_ops,
+      root_ops_used = [check, impact, audit, lift, graph, fmt, passes]
+    }
+
+    cap.enforce @offline_sandbox {
+      target = @offline_compiler,
+      mode = enforce_freeze,
+      anti_lockout = [@sysir_cli],
+      rollback = revert,
+      forbids = [!eff.net_egress, !eff.shell, !eff.fileless_exec]
+    }
+  }
+}
