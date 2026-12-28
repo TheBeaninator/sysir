@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 use crate::ast::*;
 use crate::span::Span;
 
-/// Lift real-world repository files (systemd units, NFS exports, K8s/Compose YAML, Rust source)
-/// into a canonical SysIR `Module` ready for `verify_module` or `analyze_impact`.
+/// Experimental heuristic repository lifter.
+///
+/// Scans systemd units (`*.mount`, `*.service`), NFS `exports`, Kubernetes/Compose YAML
+/// (`hostPath` mounts), and Rust source (`*.rs`) to emit a canonical SysIR `Module` without
+/// modifying application code. Only emits attributes directly observed in source — never
+/// fabricates unverified security guarantees.
 pub fn lift_directory(root: &Path) -> Result<Module, String> {
     let mut files = Vec::new();
     collect_files(root, &mut files)?;
@@ -16,25 +20,27 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
     profiles.insert("core");
 
     let mut ops: Vec<Op> = Vec::new();
+    let mut used_syms: BTreeSet<String> = BTreeSet::new();
     let mut lifted_vols: BTreeSet<String> = BTreeSet::new();
-    let mut has_sealed_vpc = false;
-    let mut sealed_region_ops: Vec<Op> = Vec::new();
+    let mut export_idx: usize = 0;
 
     // Pass 1: *.mount files -> tier.vol + net.nfs_mount
     for path in &files {
         if path.extension().and_then(|e| e.to_str()) == Some("mount") {
-            let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
             profiles.insert("storage-net");
-            lift_systemd_mount(path, &content, &mut ops, &mut lifted_vols);
+            lift_systemd_mount(path, &content, &mut ops, &mut used_syms, &mut lifted_vols);
         }
     }
 
     // Pass 2: *.service files -> deploy.unit
     for path in &files {
         if path.extension().and_then(|e| e.to_str()) == Some("service") {
-            let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
             profiles.insert("storage-net");
-            lift_systemd_service(path, &content, &lifted_vols, &mut ops);
+            lift_systemd_service(path, &content, &lifted_vols, &mut ops, &mut used_syms);
         }
     }
 
@@ -42,48 +48,30 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
     for path in &files {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if fname == "exports" || fname.ends_with(".exports") {
-            let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
             profiles.insert("storage-net");
-            lift_nfs_exports(&content, &mut ops);
+            lift_nfs_exports(&content, &mut export_idx, &mut ops, &mut used_syms);
         }
     }
 
-    // Pass 4: Kubernetes / Compose YAML -> cap.region (NetworkPolicy egress: []), raw hostPath
+    // Pass 4: Kubernetes / Compose YAML -> hostPath mounts
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "yaml" || ext == "yml" {
-            let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-            if content.contains("kind: NetworkPolicy") && content.contains("egress: []") {
-                has_sealed_vpc = true;
-            }
-            lift_yaml_workloads(path, &content, &mut sealed_region_ops);
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            lift_yaml_workloads(path, &content, &mut ops, &mut used_syms);
         }
     }
 
-    // Pass 5: Rust source (*.rs) -> tool.def, work.agent, cap.closed_set
+    // Pass 5: Rust source (*.rs) -> cap.closed_set, tool.def, work.agent
     for path in &files {
         if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-            let before = sealed_region_ops.len();
-            lift_rust_source(path, &content, &mut sealed_region_ops, &mut profiles);
-            let _ = before;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            lift_rust_source(path, &content, &mut ops, &mut used_syms, &mut profiles);
         }
-    }
-
-    if has_sealed_vpc {
-        ops.push(Op {
-            results: vec![],
-            dialect: "cap".into(),
-            name: "region".into(),
-            symbol: Some("lifted_vpc".into()),
-            operands: vec![],
-            attrs: vec![attr_ident("egress", "none")],
-            type_sig: None,
-            region: sealed_region_ops,
-            span: Span::default(),
-        });
-    } else {
-        ops.extend(sealed_region_ops);
     }
 
     let mod_name = sanitize_ident(
@@ -110,7 +98,8 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("failed to read '{}': {}", dir.display(), e))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read '{}': {}", dir.display(), e))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
@@ -128,14 +117,30 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn unique_sym(used: &mut BTreeSet<String>, base: &str) -> String {
+    let clean = sanitize_ident(base);
+    if used.insert(clean.clone()) {
+        return clean;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{}_{}", clean, n);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn lift_systemd_mount(
     path: &Path,
     content: &str,
     ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
     lifted_vols: &mut BTreeSet<String>,
 ) {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("vol");
-    let sym = sanitize_ident(stem);
+    let sym = unique_sym(used_syms, stem);
     let mut where_path = String::new();
     let mut fs_type = String::new();
     let mut options = String::new();
@@ -154,8 +159,6 @@ fn lift_systemd_mount(
     if fs_type.starts_with("nfs") {
         let ver = if options.contains("vers=3") || options.contains("nfsvers=3") {
             3
-        } else if options.contains("vers=4") || options.contains("nfsvers=4") {
-            4
         } else {
             4
         };
@@ -165,10 +168,7 @@ fn lift_systemd_mount(
             name: "nfs_mount".into(),
             symbol: Some(sym),
             operands: vec![],
-            attrs: vec![
-                attr_int("version", ver),
-                attr_str("mount_point", &where_path),
-            ],
+            attrs: vec![attr_int("version", ver), attr_str("mount_point", &where_path)],
             type_sig: None,
             region: vec![],
             span: Span::default(),
@@ -191,10 +191,7 @@ fn lift_systemd_mount(
     };
 
     lifted_vols.insert(sym.clone());
-    let mut attrs = vec![
-        attr_ident("tier", tier),
-        attr_bool("removable", removable),
-    ];
+    let mut attrs = vec![attr_ident("tier", tier), attr_bool("removable", removable)];
     if !where_path.is_empty() {
         attrs.push(attr_str("mount_root", &where_path));
     }
@@ -224,9 +221,10 @@ fn lift_systemd_service(
     content: &str,
     lifted_vols: &BTreeSet<String>,
     ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
 ) {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
-    let sym = sanitize_ident(stem);
+    let sym = unique_sym(used_syms, stem);
     let mut reqs = Vec::new();
     let mut wants = Vec::new();
 
@@ -278,14 +276,18 @@ fn lift_systemd_service(
     });
 }
 
-fn lift_nfs_exports(content: &str, ops: &mut Vec<Op>) {
-    let mut idx = 0usize;
+fn lift_nfs_exports(
+    content: &str,
+    export_idx: &mut usize,
+    ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
+) {
     for line in content.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        idx += 1;
+        *export_idx += 1;
         let export_path = t.split_whitespace().next().unwrap_or("");
         let mut attrs = vec![attr_str("path", export_path)];
         if let Some(pos) = t.find("fsid=") {
@@ -300,11 +302,12 @@ fn lift_nfs_exports(content: &str, ops: &mut Vec<Op>) {
                 attrs.push(attr_str("fsid", &fsid_val));
             }
         }
+        let sym = unique_sym(used_syms, &format!("nfs_export_{}", *export_idx));
         ops.push(Op {
             results: vec![],
             dialect: "net".into(),
             name: "nfs_export".into(),
-            symbol: Some(format!("nfs_export_{}", idx)),
+            symbol: Some(sym),
             operands: vec![],
             attrs,
             type_sig: None,
@@ -314,28 +317,48 @@ fn lift_nfs_exports(content: &str, ops: &mut Vec<Op>) {
     }
 }
 
-fn lift_yaml_workloads(path: &Path, content: &str, ops: &mut Vec<Op>) {
-    let stem = sanitize_ident(path.file_stem().and_then(|s| s.to_str()).unwrap_or("workload"));
-    let mut raw_paths = Vec::new();
+fn lift_yaml_workloads(
+    path: &Path,
+    content: &str,
+    ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
+) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("workload");
+    let mut host_paths = Vec::new();
+    let mut in_host_path_indent: Option<usize> = None;
+
     for line in content.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("path:") {
-            let p = rest.trim().trim_matches('"').trim_matches('\'');
-            if p.starts_with('/') {
-                raw_paths.push(p.to_string());
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(hp_indent) = in_host_path_indent {
+            if indent <= hp_indent {
+                in_host_path_indent = None;
+            } else if let Some(rest) = trimmed.strip_prefix("path:") {
+                let p = rest.trim().trim_matches('"').trim_matches('\'');
+                if p.starts_with('/') {
+                    host_paths.push(p.to_string());
+                }
             }
         }
+        if trimmed == "hostPath:" || trimmed.ends_with(" hostPath:") {
+            in_host_path_indent = Some(indent);
+        }
     }
-    if !raw_paths.is_empty() {
+
+    if !host_paths.is_empty() {
+        let sym = unique_sym(used_syms, &format!("yaml_{}", stem));
         ops.push(Op {
             results: vec![],
             dialect: "deploy".into(),
             name: "unit".into(),
-            symbol: Some(format!("yaml_{}", stem)),
+            symbol: Some(sym),
             operands: vec![],
             attrs: vec![Attr {
                 key: "mounts".into(),
-                value: AttrValue::List(raw_paths.into_iter().map(AttrValue::Str).collect()),
+                value: AttrValue::List(host_paths.into_iter().map(AttrValue::Str).collect()),
                 span: Span::default(),
             }],
             type_sig: None,
@@ -345,16 +368,192 @@ fn lift_yaml_workloads(path: &Path, content: &str, ops: &mut Vec<Op>) {
     }
 }
 
+/// Strip Rust `//` and `/* ... */` (nested) comments. When `strip_strings` is true,
+/// string literals (`"..."` and `r#"..."#`) are also replaced with spaces so string
+/// contents like `"openat2"` or `"sysir:trust=untrusted"` cannot fool static checks.
+fn strip_rust_lexical(src: &str, strip_strings: bool) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        // Line comment
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: r#"..."# or r"..."
+        if b[i] == b'r' && (i == 0 || !is_ident_byte(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < n && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && b[j] == b'"' {
+                let start = i;
+                j += 1;
+                while j < n {
+                    if b[j] == b'"' {
+                        let mut k = 0;
+                        while k < hashes && j + 1 + k < n && b[j + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j = j + 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if strip_strings {
+                    for &ch in &b[start..j] {
+                        out.push(if ch == b'\n' { '\n' } else { ' ' });
+                    }
+                } else {
+                    out.push_str(&src[start..j]);
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Normal string literal
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if strip_strings {
+                for &ch in &b[start..i] {
+                    out.push(if ch == b'\n' { '\n' } else { ' ' });
+                }
+            } else {
+                out.push_str(&src[start..i]);
+            }
+            continue;
+        }
+        // Normal char
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Extract `(fn_name, signature, body)` for Rust `fn` items from comment-and-string-stripped code.
+fn extract_rust_functions(code_no_strings: &str) -> Vec<(String, String, String)> {
+    let mut funcs = Vec::new();
+    let bytes = code_no_strings.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+
+    while i + 3 < n {
+        if &bytes[i..i + 2] == b"fn"
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            let mut j = i + 3;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let name_start = j;
+            while j < n && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let fn_name = code_no_strings[name_start..j].to_string();
+            if fn_name.is_empty() {
+                i += 2;
+                continue;
+            }
+            // Advance to opening `{` of function body (skipping generics/params/where)
+            let sig_start = j;
+            let mut paren_depth = 0usize;
+            while j < n {
+                match bytes[j] {
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b'{' if paren_depth == 0 => break,
+                    b';' if paren_depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= n || bytes[j] != b'{' {
+                i = j + 1;
+                continue;
+            }
+            let sig = code_no_strings[sig_start..j].to_string();
+            let body_start = j + 1;
+            let mut brace_depth = 1usize;
+            j += 1;
+            while j < n && brace_depth > 0 {
+                match bytes[j] {
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let body_end = j.saturating_sub(1);
+            let body = code_no_strings[body_start..body_end].to_string();
+            funcs.push((fn_name, sig, body));
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    funcs
+}
+
 fn lift_rust_source(
     path: &Path,
     content: &str,
     ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
     profiles: &mut BTreeSet<&'static str>,
 ) {
-    let stem = sanitize_ident(path.file_stem().and_then(|s| s.to_str()).unwrap_or("mod"));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mod");
+    let code_no_comments = strip_rust_lexical(content, false);
+    let code_no_strings = strip_rust_lexical(content, true);
 
-    // 1. Lift closed capability enums: `pub enum AdminOp { ... }` / `RootOp`
-    let lines: Vec<&str> = content.lines().collect();
+    // 1. Lift closed capability enums: `pub enum AdminOp { ... }` / `RootOp` / `CapOp`
+    let lines: Vec<&str> = code_no_strings.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let t = lines[i].trim();
@@ -370,14 +569,20 @@ fn lift_rust_source(
             let mut variants = Vec::new();
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with('}') {
-                let v = lines[i].trim().trim_end_matches(',').split('(').next().unwrap_or("").trim();
-                if !v.is_empty() && !v.starts_with("//") && !v.starts_with('#') {
+                let v = lines[i]
+                    .trim()
+                    .trim_end_matches(',')
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !v.is_empty() && !v.starts_with('#') {
                     variants.push(AttrValue::Ident(sanitize_ident(v)));
                 }
                 i += 1;
             }
             if !variants.is_empty() {
-                let sym = sanitize_ident(&name);
+                let sym = unique_sym(used_syms, &name);
                 ops.push(Op {
                     results: vec![sym.clone()],
                     dialect: "cap".into(),
@@ -398,40 +603,13 @@ fn lift_rust_source(
         i += 1;
     }
 
-    // Strip `//` line comments so doc/TODO comments mentioning `openat2` or `Command::new`
-    // do not create false positives or false negatives.
-    let code_only: String = lines
-        .iter()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // 2. Lift path-taking tool handlers in Rust (`fn ...(...path: &Path...)`)
-    let has_openat2 = code_only.contains("RESOLVE_NO_SYMLINKS") || code_only.contains("openat2");
-    for line in &lines {
-        let t = line.trim();
-        if (t.starts_with("pub fn ") || t.starts_with("fn "))
-            && (t.contains("file_path") || t.contains("image_path") || t.contains("artifact_path"))
-        {
+    // 2. Lift path-taking tool handlers in Rust — per-function body check, zero fabricated guarantees.
+    for (fn_name, sig, body) in extract_rust_functions(&code_no_strings) {
+        if sig.contains("file_path") || sig.contains("image_path") || sig.contains("artifact_path") {
             profiles.insert("ai-agents");
-            let fn_name = t
-                .split_whitespace()
-                .nth(if t.starts_with("pub ") { 2 } else { 1 })
-                .unwrap_or("tool")
-                .split('(')
-                .next()
-                .unwrap_or("tool");
-            let mut attrs = vec![
-                attr_ident("access", "read_only"),
-                attr_ident("error_contract", "actionable_hint"),
-                attr_bool("accepts_path", true),
-                Attr {
-                    key: "path_allowlist".into(),
-                    value: AttrValue::List(vec![AttrValue::Str("scratch:work/<job>".into())]),
-                    span: Span::default(),
-                },
-                attr_bool("blocks_restricted", true),
-            ];
+            let sym = unique_sym(used_syms, &fn_name);
+            let has_openat2 = body.contains("RESOLVE_NO_SYMLINKS") || body.contains("openat2");
+            let mut attrs = vec![attr_bool("accepts_path", true)];
             if has_openat2 {
                 attrs.push(attr_bool("kernel_openat2_no_symlinks", true));
             }
@@ -439,7 +617,7 @@ fn lift_rust_source(
                 results: vec![],
                 dialect: "tool".into(),
                 name: "def".into(),
-                symbol: Some(sanitize_ident(fn_name)),
+                symbol: Some(sym),
                 operands: vec![],
                 attrs,
                 type_sig: None,
@@ -449,14 +627,20 @@ fn lift_rust_source(
         }
     }
 
-    // 3. Lift untrusted agent files that shell out (`Command::new("sh"|"bash")`)
-    let is_agent_file = stem.contains("agent")
-        || stem.contains("bot")
-        || content.contains("sysir:trust=untrusted");
-    let shells_out = code_only.contains("Command::new(\"sh\")")
-        || code_only.contains("Command::new(\"bash\")")
-        || code_only.contains("Command::new(\"/bin/sh\")");
+    // 3. Lift untrusted agent files (matched by filename or standalone directive comment)
+    let has_trust_comment = content.lines().any(|l| l.trim() == "// sysir:trust=untrusted");
+    let stem_lower = stem.to_ascii_lowercase();
+    let is_agent_file =
+        stem_lower.contains("agent") || stem_lower.contains("bot") || has_trust_comment;
+    let shells_out = ["\"sh\"", "\"bash\"", "\"/bin/sh\"", "\"/bin/bash\"", "\"dash\""]
+        .iter()
+        .any(|sh| {
+            code_no_comments.contains(&format!("Command::new({})", sh))
+                || code_no_comments.contains(&format!("Command::new( {}", sh))
+        });
+
     if is_agent_file {
+        let sym = unique_sym(used_syms, stem);
         let mut attrs = vec![attr_ident("trust", "untrusted")];
         if shells_out {
             attrs.push(Attr {
@@ -473,7 +657,7 @@ fn lift_rust_source(
             results: vec![],
             dialect: "work".into(),
             name: "agent".into(),
-            symbol: Some(stem),
+            symbol: Some(sym),
             operands: vec![],
             attrs,
             type_sig: None,
@@ -486,7 +670,13 @@ fn lift_rust_source(
 fn sanitize_ident(raw: &str) -> String {
     let mut out: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, '_');

@@ -212,7 +212,7 @@ fn is_known_op(dialect: &str, name: &str) -> bool {
     matches!(
         (dialect, name),
         ("core", "alias" | "region")
-            | ("hw", "node" | "fleet" | "switch" | "relay" | "thermal_authority" | "lease_pool")
+            | ("hw", "node" | "fleet" | "switch" | "relay" | "lease_pool")
             | ("net", "fabric" | "nfs_export" | "nfs_mount" | "mutate_nic")
             | ("tier", "vol" | "pack" | "stage" | "place" | "store" | "stream" | "placement" | "displace" | "restore")
             | ("cap", "airlock" | "region" | "closed_set" | "enforce")
@@ -221,6 +221,82 @@ fn is_known_op(dialect: &str, name: &str) -> bool {
             | ("work", "tracker" | "runtime" | "agent" | "warning" | "review" | "adapter_pool")
             | ("tool", "provider" | "def" | "hoist")
     )
+}
+
+/// Closed per-op attribute schema so 1-char typos (e.g. `egres`, `accept_path`, `cap`)
+/// fail E000 instead of silently disabling security passes.
+fn is_known_attr(dialect: &str, name: &str, key: &str) -> bool {
+    if key == "sorry" || key == "effects" || key == "effect" || key == "caps" {
+        return true;
+    }
+    match (dialect, name) {
+        ("core", "alias" | "region") => false,
+        ("hw", "node") => matches!(key, "role" | "cpu" | "gpu" | "ram" | "storage"),
+        ("hw", "fleet") => matches!(key, "members" | "placement_model" | "role"),
+        ("hw", "switch") => matches!(key, "pfc_prio" | "ecn_tc" | "speed" | "ports"),
+        ("hw", "relay") => matches!(key, "protocol" | "node_id" | "host"),
+        ("hw", "lease_pool") => matches!(key, "nodes" | "min_serving_quorum"),
+        ("net", "fabric") => matches!(key, "speed" | "cidr" | "rdma" | "mtu" | "switch"),
+        ("net", "nfs_export") => matches!(key, "fabric" | "fsid" | "version" | "path" | "vol"),
+        ("net", "nfs_mount") => matches!(key, "fabric" | "version" | "read_only" | "mount_point" | "path"),
+        ("net", "mutate_nic") => matches!(key, "fabric" | "requires_no_active_rdma"),
+        ("tier", "vol") => matches!(
+            key,
+            "tier" | "media" | "mount_root" | "removable" | "reserved_blocks" | "bulk_data" | "mkfs"
+        ),
+        ("tier", "pack") => matches!(key, "tier" | "kind" | "path"),
+        ("tier", "stage") => matches!(key, "dest" | "kind" | "path" | "src"),
+        ("tier", "place") => matches!(key, "dest" | "fabric" | "verify" | "kind"),
+        ("tier", "store") => matches!(key, "dest" | "kind" | "path"),
+        ("tier", "stream") => matches!(key, "dest" | "fabric"),
+        ("tier", "placement") => matches!(key, "protected" | "tier"),
+        ("tier", "displace") => matches!(key, "victim" | "target" | "hold"),
+        ("tier", "restore") => matches!(key, "debt"),
+        ("cap", "airlock") => matches!(key, "ingress" | "egress" | "control_channel" | "archive_sync"),
+        ("cap", "region") => matches!(key, "egress" | "threat_model"),
+        ("cap", "closed_set") => matches!(key, "ops"),
+        ("cap", "enforce") => matches!(key, "target" | "mode" | "anti_lockout" | "rollback" | "forbids"),
+        ("deploy", "factory") => matches!(key, "path" | "source" | "offline"),
+        ("deploy", "unit") => matches!(key, "requires" | "wants" | "mounts" | "after"),
+        ("deploy", "publish") => matches!(key, "mode" | "nfs_executed" | "dest"),
+        ("deploy", "netboot") => matches!(key, "fabric" | "image"),
+        ("ctrl", "engine") => matches!(
+            key,
+            "nodes" | "fabric" | "data" | "weights" | "steady_state" | "on_demand" | "always_on"
+        ),
+        ("ctrl", "daemon") => matches!(key, "root_set" | "root_ops_used"),
+        ("ctrl", "detector") => matches!(key, "retry_cap" | "on_cap_hit"),
+        ("ctrl", "quarantine") => matches!(key, "evidence" | "check_announcements"),
+        ("ctrl", "router") => matches!(
+            key,
+            "cache_aware" | "hard_exclude_author_family" | "exclusion_carrier"
+        ),
+        ("ctrl", "window_open") => matches!(key, "nodes"),
+        ("ctrl", "window_release") => matches!(key, "hold"),
+        ("ctrl", "window_swap") => matches!(
+            key,
+            "nodes" | "target_engine" | "restore_engine" | "park_wake_via"
+        ),
+        ("work", "tracker") => matches!(key, "db" | "path"),
+        ("work", "runtime") => matches!(key, "tools" | "nodes"),
+        ("work", "agent") => matches!(key, "trust" | "tools" | "forbids"),
+        ("work", "warning") => matches!(key, "close_on" | "lookup"),
+        ("work", "review") => matches!(key, "cross_family" | "groundedness_check"),
+        ("work", "adapter_pool") => matches!(key, "nodes" | "members"),
+        ("tool", "provider") => matches!(key, "listen" | "endpoint"),
+        ("tool", "def") => matches!(
+            key,
+            "provider"
+                | "access"
+                | "error_contract"
+                | "accepts_path"
+                | "path_allowlist"
+                | "blocks_restricted"
+                | "kernel_openat2_no_symlinks"
+        ),
+        ("tool", "hoist") => matches!(key, "from" | "filter_at" | "refusal_breaker" | "hardcoded_tools"),
+        _ => true,
+    }
 }
 
 struct Index {
@@ -582,6 +658,39 @@ fn check_well_formed_region(
                     .with_help("remove the duplicate attribute key"),
                 );
             }
+            if is_known_op(&op.dialect, &op.name) && !is_known_attr(&op.dialect, &op.name, &a.key) {
+                diags.push(
+                    Diagnostic::error(
+                        "E000",
+                        "well-formed",
+                        format!("unknown attribute '{}' on {}", a.key, op.full_name()),
+                        a.span,
+                    )
+                    .with_help("check spelling; SysIR rejects unknown attributes so typos cannot silently disable passes"),
+                );
+            }
+            if matches!(a.key.as_str(), "caps" | "effects" | "forbids")
+                && !matches!(a.value, AttrValue::List(_))
+            {
+                diags.push(
+                    Diagnostic::error(
+                        "E000",
+                        "well-formed",
+                        format!("attribute '{}' on {} must be a list of types ([...])", a.key, op.full_name()),
+                        a.span,
+                    ),
+                );
+            }
+            if a.key == "effect" && !matches!(a.value, AttrValue::Type(_)) {
+                diags.push(
+                    Diagnostic::error(
+                        "E000",
+                        "well-formed",
+                        format!("attribute 'effect' on {} must be a single type (use 'effects = [...]' for a list)", op.full_name()),
+                        a.span,
+                    ),
+                );
+            }
         }
 
         if let Some(sym) = &op.symbol {
@@ -895,7 +1004,13 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
             continue;
         }
         if let Some((i, decl)) = declared_sorrys.iter().enumerate().find(|(_, s)| {
-            s.code == d.code && d.span.start >= s.op_span.start && d.span.end <= s.op_span.end
+            s.code == d.code
+                && d.span.start >= s.op_span.start
+                && d.span.end <= s.op_span.end
+                && !s
+                    .child_spans
+                    .iter()
+                    .any(|c| d.span.start >= c.start && d.span.end <= c.end)
         }) {
             d.severity = Severity::Sorry;
             let suffix = match &decl.ticket {
@@ -948,6 +1063,7 @@ struct DeclaredSorry {
     reason: String,
     ticket: Option<String>,
     op_span: Span,
+    child_spans: Vec<Span>,
     span: Span,
 }
 
@@ -959,6 +1075,7 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
                 None => op.full_name(),
             };
             let attr_sp = op.attr_span("sorry").unwrap_or(op.span);
+            let child_spans: Vec<Span> = op.region.iter().map(|c| c.span).collect();
             let push_map = |attrs: &[Attr], out: &mut Vec<DeclaredSorry>| {
                 let code = attrs
                     .iter()
@@ -974,7 +1091,7 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
                     .to_string();
                 let ticket = attrs
                     .iter()
-                    .find(|a| a.key == "ticket" || a.key == "fix_card")
+                    .find(|a| a.key == "ticket")
                     .and_then(|a| a.value.as_str())
                     .map(String::from);
                 if !code.is_empty() {
@@ -984,6 +1101,7 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
                         reason,
                         ticket,
                         op_span: op.span,
+                        child_spans: child_spans.clone(),
                         span: attr_sp,
                     });
                 }
@@ -1297,12 +1415,17 @@ fn check_op(
             .unwrap_or_default();
 
         for f in &forbids {
-            if caps.iter().any(|c| c == f) || effs.iter().any(|e| e == f) {
+            if caps.iter().any(|c| type_matches_forbidden(c, f))
+                || effs.iter().any(|e| type_matches_forbidden(e, f))
+            {
                 diags.push(
                     Diagnostic::error(
                         "E011",
                         "cap-isolation",
-                        format!("work.agent grants or emits forbidden capability/effect {:?}", f),
+                        format!(
+                            "work.agent grants or emits forbidden capability/effect {}",
+                            crate::printer::format_type_expr(f)
+                        ),
                         op.attr_span("caps").unwrap_or(op.span),
                     )
                     .with_help("remove the forbidden capability from caps/effects"),
@@ -1564,11 +1687,10 @@ fn check_op(
     }
 
     // E018: phantom-node-reference (core)
-    if !idx.declared_nodes.is_empty()
-        && ((op.dialect == "ctrl"
-            && (op.name == "engine" || op.name == "window_open" || op.name == "window_swap"))
-            || (op.dialect == "hw" && op.name == "lease_pool")
-            || (op.dialect == "work" && op.name == "adapter_pool"))
+    if (op.dialect == "ctrl"
+        && (op.name == "engine" || op.name == "window_open" || op.name == "window_swap"))
+        || (op.dialect == "hw" && op.name == "lease_pool")
+        || (op.dialect == "work" && op.name == "adapter_pool")
     {
         *exercised.entry("E018").or_default() += 1;
         if let Some(nodes) = op.attr("nodes").and_then(|v| v.as_list()) {
@@ -1854,15 +1976,17 @@ fn check_op(
 
     if !enforced_forbids.is_empty() && !(op.dialect == "cap" && op.name == "enforce") {
         for forbidden in enforced_forbids {
-            if effs.iter().any(|e| *e == forbidden) || caps.iter().any(|c| *c == forbidden) {
+            if effs.iter().any(|e| type_matches_forbidden(e, forbidden))
+                || caps.iter().any(|c| type_matches_forbidden(c, forbidden))
+            {
                 diags.push(
                     Diagnostic::error(
                         "E022",
                         "runtime-enforcement-safety",
                         format!(
-                            "{} emits or grants {:?}, which is forbidden by cap.enforce on enclosing region",
+                            "{} emits or grants {}, which is forbidden by cap.enforce on enclosing region",
                             op.full_name(),
-                            forbidden
+                            crate::printer::format_type_expr(forbidden)
                         ),
                         op.attr_span("effects")
                             .or_else(|| op.attr_span("caps"))
@@ -1906,17 +2030,33 @@ fn type_contains_prefix(ty: &TypeExpr, prefixes: &[String]) -> bool {
     }
 }
 
+/// True if `candidate` matches a forbidden type pattern (exact match, or `forbidden`
+/// omits type arguments so `!eff.net_egress` matches `!eff.net_egress<external>`).
+fn type_matches_forbidden(candidate: &TypeExpr, forbidden: &TypeExpr) -> bool {
+    if candidate == forbidden {
+        return true;
+    }
+    match (candidate, forbidden) {
+        (
+            TypeExpr::Named { dialect: cd, name: cn, .. },
+            TypeExpr::Named { dialect: fd, name: fnm, args: fargs },
+        ) => cd == fd && cn == fnm && fargs.is_empty(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct LinearState {
     open_holds: HashMap<String, Span>,
     consumed_holds: HashSet<String>,
-    open_debts: HashMap<String, Span>,
+    /// Maps debt SSA name -> (owning_hold_name, span)
+    open_debts: HashMap<String, (Option<String>, Span)>,
     consumed_debts: HashSet<String>,
 }
 
 impl LinearState {
     fn check_leaks(&self, diags: &mut Vec<Diagnostic>) {
-        for (debt, sp) in &self.open_debts {
+        for (debt, (_, sp)) in &self.open_debts {
             diags.push(
                 Diagnostic::error(
                     "E009",
@@ -1948,12 +2088,16 @@ fn check_linear_region(
     exercised: &mut BTreeMap<&'static str, usize>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let mut local_holds: Vec<String> = Vec::new();
+    let mut local_debts: Vec<String> = Vec::new();
+
     for op in ops {
         if op.dialect == "ctrl" && op.name == "window_open" {
             *exercised.entry("E009").or_default() += 1;
             match op.results.first() {
                 Some(h) => {
                     st.open_holds.insert(h.clone(), op.span);
+                    local_holds.push(h.clone());
                 }
                 None => {
                     diags.push(
@@ -1971,7 +2115,11 @@ fn check_linear_region(
 
         if op.dialect == "tier" && op.name == "displace" {
             *exercised.entry("E009").or_default() += 1;
+            let mut owning_hold: Option<String> = None;
             for arg in &op.operands {
+                if st.open_holds.contains_key(arg.name()) {
+                    owning_hold = Some(arg.name().to_string());
+                }
                 if idx.protected_placements.contains(arg.name()) {
                     diags.push(
                         Diagnostic::error(
@@ -1983,6 +2131,24 @@ fn check_linear_region(
                         .with_help("protected placements may only be ended by their owner"),
                     );
                 }
+            }
+            if owning_hold.is_none() {
+                if let Some(h) = op.attr("hold").and_then(attr_ref_name) {
+                    if st.open_holds.contains_key(h) {
+                        owning_hold = Some(h.to_string());
+                    }
+                }
+            }
+            if owning_hold.is_none() {
+                diags.push(
+                    Diagnostic::error(
+                        "E009",
+                        "linear-window-debt",
+                        "tier.displace requires an active !lin<!ctrl.hold> operand from ctrl.window_open",
+                        op.span,
+                    )
+                    .with_help("pass an open '%hold' from ctrl.window_open as an operand to tier.displace"),
+                );
             }
             for attr_key in ["victim", "target"] {
                 if let Some(v) = op.attr(attr_key).and_then(attr_ref_name) {
@@ -2002,7 +2168,8 @@ fn check_linear_region(
 
             match op.results.last() {
                 Some(debt) => {
-                    st.open_debts.insert(debt.clone(), op.span);
+                    st.open_debts.insert(debt.clone(), (owning_hold, op.span));
+                    local_debts.push(debt.clone());
                 }
                 None => {
                     diags.push(
@@ -2052,17 +2219,24 @@ fn check_linear_region(
 
         if op.dialect == "ctrl" && op.name == "window_release" {
             *exercised.entry("E009").or_default() += 1;
-            if !st.open_debts.is_empty() {
-                for debt in st.open_debts.keys() {
-                    diags.push(
-                        Diagnostic::error(
-                            "E009",
-                            "linear-window-debt",
-                            format!("ctrl.window_release called while restore debt '%{}' is still unconsumed", debt),
-                            op.span,
-                        )
-                        .with_help(format!("call tier.restore(%{}) before releasing the window hold", debt)),
-                    );
+            let released: Vec<String> = op.operands.iter().map(|a| a.name().to_string()).collect();
+            for h in &released {
+                for (debt, (owner, _)) in &st.open_debts {
+                    if owner.as_deref() == Some(h.as_str()) || owner.is_none() {
+                        diags.push(
+                            Diagnostic::error(
+                                "E009",
+                                "linear-window-debt",
+                                format!(
+                                    "ctrl.window_release(%{} ) called while restore debt '%{}' is still unconsumed",
+                                    h, debt
+                                )
+                                .replace(" )", ")"),
+                                op.span,
+                            )
+                            .with_help(format!("call tier.restore(%{}) before releasing '%{}'", debt, h)),
+                        );
+                    }
                 }
             }
             for arg in &op.operands {
@@ -2094,5 +2268,36 @@ fn check_linear_region(
         if !op.region.is_empty() {
             check_linear_region(&op.region, idx, st, exercised, diags);
         }
+    }
+
+    // Check leaks for linear values opened inside this region and clear them so sibling
+    // regions that reuse the same SSA name (e.g. `%hold`) cannot collide.
+    for debt in local_debts {
+        if let Some((_, sp)) = st.open_debts.remove(&debt) {
+            diags.push(
+                Diagnostic::error(
+                    "E009",
+                    "linear-window-debt",
+                    format!("linear restore debt '%{}' leaked without tier.restore", debt),
+                    sp,
+                )
+                .with_help(format!("consume '%{}' with tier.restore before leaving the window", debt)),
+            );
+        }
+        st.consumed_debts.remove(&debt);
+    }
+    for hold in local_holds {
+        if let Some(sp) = st.open_holds.remove(&hold) {
+            diags.push(
+                Diagnostic::error(
+                    "E009",
+                    "linear-window-debt",
+                    format!("linear window hold '%{}' leaked without ctrl.window_release", hold),
+                    sp,
+                )
+                .with_help(format!("consume '%{}' with ctrl.window_release", hold)),
+            );
+        }
+        st.consumed_holds.remove(&hold);
     }
 }

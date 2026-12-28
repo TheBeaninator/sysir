@@ -278,7 +278,7 @@ fn lift_sample_repo_catches_cross_layer_bugs() {
         .expect("lifted canonical .sysir should re-parse cleanly");
     let diags = verify::verify_module(&reparsed);
     let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
-    for expected in ["E004", "E005", "E011", "E016"] {
+    for expected in ["E004", "E005", "E011", "E016", "E020"] {
         assert!(
             codes.contains(&expected),
             "expected lifted sample-repo to trigger {}, got codes {:?}\nprinted:\n{}",
@@ -287,4 +287,100 @@ fn lift_sample_repo_catches_cross_layer_bugs() {
             printed
         );
     }
+
+    // Lifting sysir's own `src/` directory must NOT hallucinate `work.agent @lift`
+    let self_lifted = lift::lift_directory(Path::new("src"))
+        .expect("lift_directory should succeed on src/");
+    let self_printed = printer::print_module(&self_lifted);
+    assert!(
+        !self_printed.contains("work.agent @lift"),
+        "lift should not hallucinate work.agent @lift on its own source:\n{}",
+        self_printed
+    );
+}
+
+#[test]
+fn adversarial_regression_tests() {
+    // C4: 1-char attribute typos and type mismatches must fail E000
+    assert_error_code("module @bad { cap.region @vpc { egres = none } {} }", "E000");
+    assert_error_code("module @bad { tool.def @t { accept_path = true } }", "E000");
+    assert_error_code("module @bad { work.agent @a { effect = [!eff.shell] } }", "E000");
+
+    // H1 (E009): tier.displace without an open %hold must fail
+    assert_error_code(
+        r#"
+module @bad {
+  %s = tier.placement @tmp { protected = false } : !tier.placement<unprotected>
+  %d = tier.displace(%s) : !lin<!tier.restore_debt>
+  tier.restore(%d)
+}
+"#,
+        "E009",
+    );
+
+    // H1 (E009): concurrent windows + sibling regions reusing `%hold` must pass cleanly
+    let ok_concurrent = r#"
+module @ok {
+  %s1 = tier.placement @p1 { protected = false } : !tier.placement<unprotected>
+  %s2 = tier.placement @p2 { protected = false } : !tier.placement<unprotected>
+  %h1 = ctrl.window_open @w1 : !lin<!ctrl.hold>
+  %h2 = ctrl.window_open @w2 : !lin<!ctrl.hold>
+  %d1 = tier.displace(%h1, %s1) : !lin<!tier.restore_debt>
+  %d2 = tier.displace(%h2, %s2) : !lin<!tier.restore_debt>
+  tier.restore(%d1)
+  ctrl.window_release(%h1)
+  tier.restore(%d2)
+  ctrl.window_release(%h2)
+  core.region @r1 {
+    %h = ctrl.window_open @w3 : !lin<!ctrl.hold>
+    ctrl.window_release(%h)
+  }
+  core.region @r2 {
+    %h = ctrl.window_open @w4 : !lin<!ctrl.hold>
+    ctrl.window_release(%h)
+  }
+}
+"#;
+    let diags = check_source(ok_concurrent).expect("concurrent linear windows should parse");
+    assert!(diags.is_empty(), "expected 0 errors, got {:#?}", diags);
+
+    // H1 (E018): phantom node caught even when zero hw.node/hw.fleet are declared
+    assert_error_code(
+        "module @bad { ctrl.engine @e { nodes = [@PHANTOM] } }",
+        "E018",
+    );
+
+    // H1 (E022): parameterized effect matches unparameterized forbid + clean formatting
+    let e022_diags = check_source(
+        r#"
+module @bad {
+  cap.enforce @g { target = @vpc, mode = enforce_freeze, anti_lockout = ["sshd"], rollback = resume_or_kill, forbids = [!eff.net_egress] }
+  cap.region @vpc { egress = none } {
+    work.agent @bot { caps = [!eff.net_egress<external>] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let e022 = e022_diags
+        .iter()
+        .find(|d| d.code == "E022")
+        .expect("expected E022 for parameterized !eff.net_egress<external>");
+    assert!(
+        e022.message.contains("!eff.net_egress") && !e022.message.contains("Named {"),
+        "expected clean TypeExpr formatting in E022, got: {}",
+        e022.message
+    );
+
+    // H1 (sorry): sorry on enclosing cap.region must NOT suppress child E010
+    assert_error_code(
+        r#"
+module @bad {
+  cap.region @vpc { egress = none, sorry = { code = "E010", reason = "broad" } } {
+    work.agent @bot { caps = [!eff.net_egress] }
+  }
+}
+"#,
+        "E010",
+    );
 }

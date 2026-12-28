@@ -13,7 +13,6 @@ module @cluster_v1_legacy {
   cap.region @isolated_cluster { egress = none, threat_model = "agents_and_bugs" } {
     hw.switch @rdma_sw { pfc_prio = 0, ecn_tc = 0 }
     %power = hw.relay @pdu { protocol = redfish, node_id = 1 }
-    %therm = hw.thermal_authority { path = "/etc/cluster/thermal.conf" }
 
     %lan = net.fabric @lan { cidr = "192.0.2.0/24", speed = 2.5Gbps }
     %rail = net.fabric @rail {

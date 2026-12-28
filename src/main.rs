@@ -27,8 +27,14 @@ fn main() -> ExitCode {
             for a in args.iter().skip(1) {
                 if a == "--no-sorry" {
                     no_sorry = true;
+                } else if a.starts_with('-') && a != "-" {
+                    eprintln!("error: unknown check flag '{}'", a);
+                    return ExitCode::from(2);
                 } else if path_opt.is_none() {
                     path_opt = Some(a.as_str());
+                } else {
+                    eprintln!("error: unexpected extra argument '{}'", a);
+                    return ExitCode::from(2);
                 }
             }
             let Some(path) = path_opt else {
@@ -287,12 +293,30 @@ fn main() -> ExitCode {
             }
             let errs = new_rep.errors();
             if errs.is_empty() {
-                println!(
-                    "\nverify: ok (@{} passed all {} passes; {} open sorry(s))",
-                    new_mod.name,
-                    verify::PASSES.len(),
-                    new_rep.sorrys.len()
-                );
+                let active_total = new_rep.active_passes().len();
+                let vacuous = new_rep.vacuous_passes();
+                let exercised = active_total - vacuous.len();
+                if vacuous.is_empty() {
+                    println!(
+                        "\nverify: ok (@{} passed {}/{} active passes, 0 vacuous; profiles=[{}]; {} open sorry(s))",
+                        new_mod.name,
+                        exercised,
+                        active_total,
+                        new_rep.active_profiles.join(", "),
+                        new_rep.sorrys.len()
+                    );
+                } else {
+                    println!(
+                        "\nverify: ok (@{} passed {}/{} active passes; {} vacuous: {}; profiles=[{}]; {} open sorry(s))",
+                        new_mod.name,
+                        exercised,
+                        active_total,
+                        vacuous.len(),
+                        vacuous.join(", "),
+                        new_rep.active_profiles.join(", "),
+                        new_rep.sorrys.len()
+                    );
+                }
                 ExitCode::SUCCESS
             } else {
                 println!("\nverify: {} error(s) in new IR:", errs.len());

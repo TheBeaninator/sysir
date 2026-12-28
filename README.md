@@ -61,14 +61,16 @@ Bolting policy linters (like OPA/Conftest) onto JSON plan output still only insp
 - **no transitive symbol/fleet blast-radius graph** (`sysir impact`), and
 - **no op-scoped migration debt (`sorry`)** with stale-debt warnings when fixes land.
 
-**SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/Kubernetes/systemd as lowering backends; SysIR is the typed IR that proves cross-layer invariants hold *before* anything deploys, and reconciles against live hardware *after* it ships.
+**SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/Kubernetes/systemd as lowering backends; SysIR is the typed IR that proves cross-layer architectural consistency (SSA taint, linear holds/debts, region effect sealing, closed capability sets, transitive impact) *before* anything deploys, and pairs with `build.rs` codegen, contract tests, and live `audit` to bind runtime truth.
+
+SysIR separates its **general compiler core** (`core` profile + SSA/linear/effect/impact/`sorry` engine) from **built-in domain profile packs** (`storage-net`, `hpc-rdma`, `ops-resilience`, `ai-agents`). User-defined dialects and passes are on the roadmap.
 
 ---
 
 ## Usage
 
 ```bash
-# Zero-wiring start: lift an existing repo (systemd, NFS exports, YAML, Rust) into SysIR and verify it
+# Experimental heuristic bootstrapper: lift systemd, NFS exports, K8s hostPath YAML, and Rust into SysIR
 cargo run -- lift examples/sample-repo | cargo run -- check -
 
 # Cloud VPC + AI agent platform (profiles = [core, ai-agents], 10/10 passes exercised)

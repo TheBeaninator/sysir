@@ -136,6 +136,12 @@ fn write_type_sig(out: &mut String, ts: &TypeSig) {
     }
 }
 
+pub fn format_type_expr(t: &TypeExpr) -> String {
+    let mut out = String::new();
+    write_type_expr(&mut out, t);
+    out
+}
+
 fn write_type_expr(out: &mut String, t: &TypeExpr) {
     match t {
         TypeExpr::Named { dialect, name, args } => {

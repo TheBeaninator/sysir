@@ -6,30 +6,30 @@ You can adopt **SysIR** in two directions:
 
 ---
 
-## Step 0 — Zero-Wiring Start: Lift an Existing Repo (`sysir lift`)
+## Step 0 — Zero-Wiring Start: Lift an Existing Repo (`sysir lift`, experimental)
 
-You do **not** have to wire SysIR into your application to get protection. Point `sysir lift` at any repository directory and pipe it straight into `sysir check -`:
+You do **not** have to wire SysIR into your application to get started. `sysir lift` is an **experimental heuristic bootstrapper** that extracts directly observed structure from systemd units (`*.mount`, `*.service`), NFS `exports`, Kubernetes `hostPath` YAML, and Rust source (`*.rs`) without fabricating unverified security attributes:
 
 ```bash
 cargo run -- lift examples/sample-repo | cargo run -- check -
 ```
 
-`examples/sample-repo/` is an ordinary repo with no SysIR dependency — just systemd units (`archive.mount`, `nfs-server.service`), `nfs/exports`, and two Rust files (`file_tool.rs`, `support_agent.rs`). `sysir lift` extracts a canonical `.sysir` module from those files, and `sysir check -` immediately flags all four cross-layer bugs:
+`examples/sample-repo/` is an ordinary repo with no SysIR dependency — just systemd units (`archive.mount`, `nfs-server.service`), `nfs/exports`, and two Rust files (`file_tool.rs`, `support_agent.rs`). `sysir lift` extracts a canonical `.sysir` module from those files, and `sysir check -` immediately flags the cross-layer breaks and missing tool contracts:
 
 ```text
-error[E004] (removable-dep-soft): deploy.unit @nfs_server has hard 'requires' on removable volume '%archive'
-error[E005] (nfs-fsid-unique): duplicate NFS export fsid '3' on net.nfs_export @nfs_export_2
-error[E011] (untrusted-agent-isolation): untrusted work.agent @support_agent grants or emits forbidden !eff.shell / !eff.root_op
-error[E016] (tool-sandbox-path-guard): tool.def @read_artifact accepts caller path without kernel_openat2_no_symlinks = true
+error[E004] (removable-soft-dep): deploy.unit has hard 'requires' on removable volume 'archive'
+error[E005] (unique-fsid): duplicate NFS export fsid '3'
+error[E016] (tool-sandbox-path-guard): tool.def @read_artifact with accepts_path = true requires safe path_allowlist (no '/' or restricted paths), blocks_restricted = true, and kernel_openat2_no_symlinks = true
+error[E020] (tool-single-source-hoist): tool.def @read_artifact must declare access = read_only | write | admin (found None)
+error[E020] (tool-single-source-hoist): tool.def @read_artifact must set error_contract = actionable_hint (found None)
+error[E011] (cap-isolation): work.agent @support_agent (trust = untrusted) is unconditionally forbidden from holding !eff.shell or !eff.root_op
 ```
 
-In CI, you can lift on every PR with zero application changes:
+In CI, you can lift on every PR with zero application changes (and diff two lifted snapshots with `sysir impact`):
 
 ```bash
 sysir lift . > /tmp/pr.sysir
 sysir check /tmp/pr.sysir
-# Optional: diff lifted code against your intended architecture
-sysir impact system.sysir /tmp/pr.sysir
 ```
 
 ---
@@ -139,8 +139,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../system.sysir");
     let src = fs::read_to_string("../system.sysir").expect("read system.sysir");
     let module = sysir::parser::parse_module(&src).expect("valid SysIR syntax");
-    let errs = sysir::verify::verify_module(&module);
-    assert!(errs.is_empty(), "SysIR verification failed:\n{:#?}", errs);
+    let report = sysir::verify::verify_module_with_coverage(&module);
+    assert!(report.errors().is_empty(), "SysIR verification failed:\n{:#?}", report.errors());
+    assert!(report.sorrys.is_empty(), "SysIR has open sorry debt:\n{:#?}", report.sorrys);
 
     // Lower `cap.closed_set @admin_ops` into a closed Rust enum
     let mut variants = Vec::new();
@@ -221,7 +222,7 @@ error[E010] (egress-region-seal): work.agent emits or grants !eff.net_egress ins
 64 |       caps = [!cap.ticket_read, !eff.net_egress],
    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: route external traffic strictly through an explicit cap.airlock outside the sealed region
-error[E022] (runtime-enforcement-safety): work.agent emits or grants Named { dialect: "eff", name: "net_egress", args: [] }, which is forbidden by cap.enforce on enclosing region
+error[E022] (runtime-enforcement-safety): work.agent emits or grants !eff.net_egress, which is forbidden by cap.enforce on enclosing region
 failed: @support_platform emitted 2 verification error(s)
 ```
 
