@@ -3,6 +3,6 @@ name = "sysir"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Typed, multi-dialect SSA intermediate representation and static verifier for air-gapped compute clusters"
+description = "Typed, multi-dialect SSA intermediate representation, static verifier, and migration-debt tracker for complex systems and compute infrastructure"
 
 [dependencies]

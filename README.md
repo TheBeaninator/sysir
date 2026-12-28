@@ -1,12 +1,23 @@
 # SysIR
 
-A general, mechanism-agnostic, typed SSA intermediate representation and standalone Rust verifier (`sysir`) for autonomous and air-gapped compute clusters.
+A general, mechanism-agnostic, typed SSA intermediate representation, static verifier, and migration-debt tracker (`sysir`) for complex systems and compute infrastructure.
 
 Zero external Rust dependencies (`std`-only) — compiles offline in under a second on any host.
 
-## Why SysIR?
+## Why SysIR? (And Why Not Just Terraform / Nix / OPA?)
 
-Prose specs and declarative IaC describe *desired state*, but they cannot fail to compile when two subsystems contradict each other. SysIR models **physical invariants, storage-tier dataflow, linear hardware ownership, effect boundaries, and fault seams** in canonical MLIR-style SSA form so illegal topologies fail before hardware is wired or code is written.
+Terraform, Nix, and Ansible are **provisioners and package builders** — they describe *what resources to create* and *in what order*. They do not have a type system for **dataflow, linear resource ownership, or cross-layer effects**.
+
+Terraform will happily apply a plan that:
+- mounts a cold archive disk and lets a synchronous control-plane lock `stat()` it,
+- opens an exclusive hardware maintenance window, displaces cached state, and releases the hold without restoring it,
+- mounts NFSv4 over a 100 GbE RoCE rail (silently trunking onto management ethernet),
+- exposes a host-side path-reading tool to a sandboxed agent without `openat2(RESOLVE_NO_SYMLINKS)` containment, or
+- lets a cache-aware router silently defeat cross-family review by routing back onto a warm author model.
+
+Bolting policy linters (like OPA/Conftest) onto JSON plan output still only inspects flat resource dictionaries — it gives you no SSA def-use taint propagation, no linear resource tracking across nested scopes, no transitive symbol/fleet blast-radius graph, and no scoped debt tracking (`sorry`) for incremental migrations.
+
+**SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/systemd as lowering backends; SysIR is the typed IR that proves cross-layer invariants hold *before* anything is wired or deployed, and reconciles against live hardware *after* it ships.
 
 Key capabilities:
 - **Pass 0 (`E000`) + 22 structural verification passes (`E001`–`E022`)** with explicit pass-coverage reporting (no silent vacuous passes).
