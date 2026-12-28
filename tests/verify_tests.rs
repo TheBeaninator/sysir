@@ -1,0 +1,248 @@
+use sysir::{audit, check_source, impact, parser, printer, verify};
+
+const CLUSTER_V1_LEGACY: &str = include_str!("../examples/cluster-v1-legacy.sysir");
+const CLUSTER_V2_CLEAN: &str = include_str!("../examples/cluster-v2-clean.sysir");
+const BIO_LAB: &str = include_str!("../examples/bio-lab.sysir");
+
+fn assert_error_code(src: &str, expected_code: &str) {
+    let diags = check_source(src).expect("snippet should parse cleanly");
+    assert!(
+        diags.iter().any(|d| d.code == expected_code),
+        "expected error code {}, got diagnostics: {:#?}",
+        expected_code,
+        diags
+    );
+}
+
+#[test]
+fn cluster_v2_clean_passes_all_22_passes_non_vacuously() {
+    let m = parser::parse_module(CLUSTER_V2_CLEAN).expect("cluster-v2-clean should parse");
+    let rep = verify::verify_module_with_coverage(&m);
+    assert!(rep.errors().is_empty(), "expected 0 errors, got:\n{:#?}", rep.errors());
+    assert!(rep.sorrys.is_empty(), "expected 0 sorrys, got:\n{:#?}", rep.sorrys);
+    assert!(
+        rep.vacuous_passes().is_empty(),
+        "expected 0 vacuous passes, got {:?}",
+        rep.vacuous_passes()
+    );
+}
+
+#[test]
+fn canonical_printer_round_trips_ast() {
+    let ast1 = parser::parse_module(CLUSTER_V2_CLEAN).expect("initial parse");
+    let printed = printer::print_module(&ast1);
+    let ast2 = parser::parse_module(&printed).expect("re-parse printed output");
+    assert_eq!(printed, printer::print_module(&ast2));
+}
+
+#[test]
+fn legacy_sorry_debt_and_stale_sorry_detection() {
+    let m = parser::parse_module(CLUSTER_V1_LEGACY).expect("cluster-v1-legacy should parse");
+    let rep = verify::verify_module_with_coverage(&m);
+    assert!(rep.errors().is_empty(), "expected 0 unsuppressed errors, got:\n{:#?}", rep.errors());
+    assert_eq!(rep.sorrys.len(), 8, "expected 8 explicit sorry debts");
+
+    let stale = r#"
+module @clean {
+  tier.vol @state {
+    tier = state,
+    reserved_blocks = true,
+    weights = forbidden,
+    sorry = { code = "E019", reason = "already fixed" }
+  } : !tier.vol<state>
+}
+"#;
+    let rep_stale = verify::verify_module_with_coverage(&parser::parse_module(stale).unwrap());
+    assert!(rep_stale.errors().is_empty());
+    assert!(rep_stale.sorrys.is_empty());
+    assert!(rep_stale.diags.iter().any(|d| d.pass == "sorry-stale"));
+
+    // Scoped sorry for E019 must NOT suppress E003 on the same op
+    let wrong_code = r#"
+module @bad {
+  tier.vol @state {
+    tier = state,
+    weights = allowed,
+    sorry = { code = "E019", reason = "wrong code" }
+  } : !tier.vol<state>
+}
+"#;
+    assert_error_code(wrong_code, "E003");
+}
+
+#[test]
+fn bio_lab_custom_policies_pass_and_enforce() {
+    let diags = check_source(BIO_LAB).expect("bio-lab should parse");
+    assert!(diags.is_empty(), "expected 0 diagnostics, got {:#?}", diags);
+
+    let bad_mount = BIO_LAB.replace("stage:fold", "/srv/raw-disks/fold");
+    assert_error_code(&bad_mount, "E014");
+
+    let bad_restricted = BIO_LAB.replace("scratch:samples/<job>", "scratch:patient_data");
+    assert_error_code(&bad_restricted, "E016");
+}
+
+#[test]
+fn core_ssa_and_well_formedness_e000() {
+    assert_error_code(
+        r#"
+module @bad {
+  %w = tier.pack @m { tier = cold } : !tier.bytes<cold, weight>
+  ctrl.engine @llm(%w) { weights = %w }
+  %w = tier.stage @decoy { dest = stage } : !tier.bytes<stage, weight>
+}
+"#,
+        "E000",
+    );
+    assert_error_code(
+        r#"
+module @bad {
+  tool.def @v { access = read_only, error_contract = actionable_hint, accepts_path = true, blocks_restricted = true, blocks_restricted = false }
+}
+"#,
+        "E000",
+    );
+    assert_error_code("module @bad { ctrl.engnie @llm {} }", "E000");
+    assert_error_code(
+        r#"
+module @bad {
+  ctrl.engine @llm(%later) {}
+  %later = tier.stage @s { dest = stage } : !tier.bytes<stage, weight>
+}
+"#,
+        "E000",
+    );
+}
+
+#[test]
+fn storage_network_linear_and_capability_passes() {
+    // E001: 1-hop alias and @symbol cold serve
+    let diags = check_source(
+        r#"
+module @bad {
+  %c = tier.pack @m { tier = cold } : !tier.bytes<cold, weight>
+  %x = core.alias(%c)
+  ctrl.engine @e1(%x) { weights = %x }
+  ctrl.engine @e2(@m) { weights = @m }
+}
+"#,
+    )
+    .unwrap();
+    assert!(diags.iter().filter(|d| d.code == "E001").count() >= 2);
+
+    // E002..E008
+    assert_error_code("module @bad { work.kanban @b { effects = [!eff.io_sync<cold>] } }", "E002");
+    assert_error_code(
+        "module @bad { %s = tier.vol @st { tier = state, weights = forbidden } : !tier.vol<state> tier.stage @x { dest = %s, kind = weight } }",
+        "E003",
+    );
+    assert_error_code(
+        "module @bad { %a = tier.vol @arc { tier = cold, removable = true } : !tier.vol<cold> deploy.unit @nfs { requires = [%a] } }",
+        "E004",
+    );
+    assert_error_code("module @bad { net.nfs_export @e1 { fsid = 3 } net.nfs_export @e2 { fsid = 3 } }", "E005");
+    assert_error_code(
+        "module @bad { %r = net.fabric @rail { speed = 100Gbps, roce = { pfc_prio = 0 } } net.nfs_mount @m(%r) { fabric = %r, version = 4 } }",
+        "E006",
+    );
+    assert_error_code("module @bad { deploy.publish @bin { nfs_executed = true, mode = rename } }", "E007");
+    assert_error_code(
+        "module @bad { %r = net.fabric @rail { speed = 100Gbps, roce = { pfc_prio = 0 } } net.mutate_nic @n(%r) { fabric = %r } }",
+        "E008",
+    );
+
+    // E009: leaked hold, unassigned displace, double restore, nested-region release
+    assert_error_code("module @bad { %h = ctrl.window_open @w : !lin<!ctrl.hold> }", "E009");
+    assert_error_code(
+        r#"
+module @bad {
+  %s = tier.placement @tmp { protected = false } : !tier.placement<unprotected>
+  %h = ctrl.window_open @w : !lin<!ctrl.hold>
+  %d = tier.displace(%h, %s) : !lin<!tier.restore_debt>
+  core.region @inner { ctrl.window_release(%h) }
+  tier.restore(%d)
+}
+"#,
+        "E009",
+    );
+
+    // E010..E013
+    assert_error_code(
+        "module @bad { cap.region @airgap { egress = none } { work.agent @r { caps = [!eff.net_egress] } } }",
+        "E010",
+    );
+    assert_error_code(
+        "module @bad { work.agent @voice { role = operator_voice, caps = [!eff.shell] } }",
+        "E011",
+    );
+    assert_error_code(
+        "module @bad { ctrl.detector @d { retry_cap = 3, on_cap_hit = skip } }",
+        "E012",
+    );
+    assert_error_code(
+        "module @bad { ctrl.quarantine @q { evidence = transient_burst, check_announcements = false } }",
+        "E013",
+    );
+
+    // E017, E019, E020, E021, E022
+    assert_error_code(
+        "module @bad { work.review @r { cross_family = true } ctrl.router @rt { cache_aware = true, hard_exclude_author_family = true, exclusion_carrier = x_actor_cap } }",
+        "E017",
+    );
+    assert_error_code(
+        "module @bad { tier.vol @s { tier = state, mkfs = \"ext4 -m0\" } : !tier.vol<state> }",
+        "E019",
+    );
+    assert_error_code(
+        "module @bad { hw.switch @sw {} tool.hoist @m { from = [@sw], filter_at = sampler, refusal_breaker = 3 } }",
+        "E020",
+    );
+    assert_error_code(
+        "module @bad { tool.def @t { access = read_only, error_contract = actionable_hint } tool.hoist @m { from = [@t], filter_at = invoke_only, refusal_breaker = 99 } }",
+        "E021",
+    );
+    assert_error_code(
+        r#"
+module @bad {
+  cap.enforce @guard {
+    target = @lab,
+    mode = enforce_freeze,
+    anti_lockout = ["sshd"],
+    rollback = resume_or_kill,
+    forbids = [!eff.fileless_exec]
+  }
+  cap.region @lab { egress = none } {
+    work.agent @rogue { effects = [!eff.fileless_exec] }
+  }
+}
+"#,
+        "E022",
+    );
+}
+
+#[test]
+fn impact_transitive_and_audit_live() {
+    let old_m = parser::parse_module(CLUSTER_V1_LEGACY).unwrap();
+    let new_m = parser::parse_module(CLUSTER_V2_CLEAN).unwrap();
+    let rep = impact::analyze_impact(&old_m, &new_m);
+    assert!(rep.added.iter().any(|a| a.contains("hw.fleet @specialist_fleet")));
+
+    // Audit: 100G NIC cannot mask dead 2.5G LAN
+    let probe_dead_lan = r#"{
+        "nics": [
+            {"name": "eth0", "state": "down", "speed_mbps": 2500},
+            {"name": "eth1", "state": "up", "speed_mbps": 100000}
+        ],
+        "disks": []
+    }"#;
+    let findings = audit::audit_live(&new_m, Some(probe_dead_lan), None).unwrap();
+    assert!(findings.iter().any(|f| f.severity == "ERROR" && f.check == "probe-fabric"));
+
+    // Audit: recursive nested layout check catches forbidden raw mount literal
+    let nested_layout = r#"{
+        "volumes": [{"id": "state-1", "role": "state", "mount": "/mnt/raw/state-1"}],
+        "components": {"board": {"paths": {"db": "/mnt/raw/state-1/board.db"}}}
+    }"#;
+    let findings = audit::audit_live(&new_m, None, Some(nested_layout)).unwrap();
+    assert!(findings.iter().any(|f| f.severity == "WARN" && f.check == "layout-vol-literal"));
+}

@@ -1,0 +1,166 @@
+// Example: Clean, verified target air-gapped compute cluster (0 sorrys, 22/22 passes exercised).
+module @cluster_v2_clean {
+  forbid_mount_prefixes = ["/mnt/raw/"],
+  restricted_paths = ["holdouts", "state:", "secrets"]
+} {
+  cap.airlock @sync_hub {
+    control_channel = "ssh_agent",
+    archive_sync = "one_way_pull"
+  }
+
+  cap.region @airgap { egress = none, threat_model = "agents_and_bugs" } {
+    hw.switch @rail_sw { pfc_prio = 0, ecn_tc = 0 }
+    %power = hw.relay @pdu { protocol = matter, node_id = 1 }
+    %therm = hw.thermal_authority { path = "/etc/cluster/thermal.conf" }
+
+    %lan = net.fabric @lan { cidr = "192.0.2.0/24", speed = 2.5Gbps }
+    %rail = net.fabric @rail {
+      cidr = "198.51.100.0/24",
+      speed = 100Gbps,
+      switch = @rail_sw,
+      roce = { pfc_prio = 0, ecn_tc = 0, mtu = 9000 }
+    }
+
+    %vol_state = tier.vol @state_vol {
+      tier = state,
+      reserved_blocks = true,
+      weights = forbidden,
+      removable = false
+    } : !tier.vol<state>
+
+    %vol_stage = tier.vol @stage_vol {
+      tier = stage,
+      media = nvme,
+      removable = false
+    } : !tier.vol<stage>
+
+    %vol_cold = tier.vol @cold_archive {
+      tier = cold,
+      mount_root = "/archive-vol",
+      removable = true
+    } : !tier.vol<cold>
+
+    net.nfs_export @export_stage(%rail, %vol_stage) {
+      fabric = %rail,
+      version = 3,
+      fsid = "stage-01"
+    }
+
+    net.nfs_mount @worker_stage(%rail, %vol_stage) {
+      fabric = %rail,
+      version = 3,
+      read_only = true
+    }
+
+    %ctrl = hw.node @ctrl_0 { role = control }
+    %tp4_fleet = hw.fleet @tp4_fleet {
+      desired_state_model = single_engine,
+      members = [@W1, @W2, @W3, @W4]
+    }
+    %fast_fleet = hw.fleet @fast_fleet {
+      desired_state_model = single_engine,
+      members = [@W5, @W6]
+    }
+    %specialist_fleet = hw.fleet @specialist_fleet {
+      desired_state_model = multi_slot,
+      members = [@W7]
+    }
+
+    hw.lease_pool @dynamic_leases {
+      nodes = [@W5, @W6],
+      min_serving_quorum = 1
+    }
+
+    deploy.unit @nfs_server { wants = [%vol_cold], requires = [%vol_stage] }
+    deploy.publish @engine_bins(%vol_stage) { nfs_executed = true, mode = new_name }
+    net.mutate_nic @rail_tune(%rail) { fabric = %rail, requires_no_active_rdma = true }
+
+    %cold_pack = tier.pack @raw_weights { kind = weight, tier = cold } : !tier.bytes<cold, weight>
+    %staged = tier.stage(%cold_pack) { dest = %vol_stage, kind = weight, path = "stage:models" } : !tier.bytes<stage, weight>
+    %placed_rail = tier.place(%staged) { dest = cache, fabric = %rail, verify = blake3 } : !tier.bytes<cache, weight>
+    %placed_lan = tier.place(%staged) { dest = cache, fabric = %lan, verify = blake3 } : !tier.bytes<cache, weight>
+
+    %engram = tier.placement @pinned_state { protected = true } : !tier.placement<protected>
+    %scratch = tier.placement @eval_cache { protected = false } : !tier.placement<unprotected>
+    %hold = ctrl.window_open @maint_win { nodes = [@W1, @W2, @W3, @W4] } : !lin<!ctrl.hold>
+    %debt = tier.displace(%hold, %scratch) : !lin<!tier.restore_debt>
+    tier.restore(%debt)
+    ctrl.window_release(%hold)
+
+    ctrl.engine @primary_tp4(%placed_rail) {
+      nodes = [@W1, @W2, @W3, @W4],
+      fabric = %rail,
+      weights = %placed_rail,
+      steady_state = true
+    }
+
+    ctrl.engine @alt_tp4(%placed_rail) {
+      fabric = %rail,
+      weights = %placed_rail,
+      on_demand = true
+    }
+
+    ctrl.engine @fast_pool(%placed_rail) {
+      nodes = [@W5, @W6],
+      fabric = %rail,
+      weights = %placed_rail
+    }
+
+    ctrl.engine @critic_a(%placed_lan) { nodes = [@W7], fabric = %lan, weights = %placed_lan, always_on = true }
+    ctrl.engine @vision_b(%placed_lan) { nodes = [@W7], fabric = %lan, weights = %placed_lan, always_on = true }
+
+    ctrl.window_swap @nightly_swap {
+      nodes = [@W1, @W2, @W3, @W4],
+      target_engine = @alt_tp4,
+      restore_engine = @primary_tp4,
+      park_wake_via = outbox_relay
+    }
+
+    work.rap_provider @rpc_server { listen = "127.0.0.1:8090" }
+
+    tool.def @file_reader {
+      provider = @rpc_server,
+      access = read_only,
+      error_contract = actionable_hint,
+      accepts_path = true,
+      path_allowlist = ["scratch:work/<job>"],
+      blocks_restricted = true,
+      kernel_openat2_no_symlinks = true
+    }
+
+    %toolset = tool.hoist @agent_menu {
+      from = [@rpc_server, @file_reader],
+      filter_at = sampler,
+      refusal_breaker = 3
+    }
+
+    work.review @code_review { cross_family = true, groundedness_check = @critic_a }
+
+    ctrl.router @cost_router {
+      cache_aware = true,
+      hard_exclude_author_family = true,
+      exclusion_carrier = thread_metadata
+    }
+
+    cap.enforce @active_defense {
+      target = @airgap,
+      mode = enforce_freeze,
+      anti_lockout = ["pid1", "sshd", "supervisor"],
+      rollback = resume_or_kill,
+      forbids = [!eff.fileless_exec, !eff.reverse_shell, !eff.net_egress]
+    }
+
+    %root_ops = cap.closed_set @root_boundary { ops = [power_cycle, restart_unit, detach_cold] }
+    ctrl.daemon @supervisor { root_set = %root_ops, root_ops_used = [power_cycle, restart_unit] }
+    ctrl.detector @engine_down { retry_cap = 3, on_cap_hit = open_diagnosis_card }
+    ctrl.quarantine @node_quarantine { evidence = persistent_3x, check_announcements = true }
+    work.kanban @board { db = %vol_state }
+    work.warning @hw_warn { lookup = card_id, close_on = fresh_probe }
+    work.agent @operator_bot {
+      role = operator_voice,
+      tools = %toolset,
+      caps = [!cap.status_read],
+      forbids = [!eff.shell, !eff.root_op]
+    }
+  }
+}
