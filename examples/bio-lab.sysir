@@ -1,31 +1,21 @@
-// Example: Non-LLM air-gapped bio-compute lab cluster demonstrating domain generality.
+// Example: Isolated bio-compute lab using `core`, `storage-net`, and `ai-agents` profiles.
 module @bio_lab {
+  profiles = ["core", "storage-net", "ai-agents"],
   forbid_mount_prefixes = ["/srv/raw-disks/"],
   restricted_paths = ["patient_data", "private_keys"]
 } {
   cap.region @isolated_lab { egress = none } {
     %mgmt = net.fabric @mgmt { speed = 10Gbps }
-    %ib = net.fabric @ib_fabric { speed = 100Gbps, roce = { pfc_prio = 0 } }
-
-    %s = tier.vol @meta_state { tier = state, reserved_blocks = true, weights = forbidden } : !tier.vol<state>
+    %s = tier.vol @meta_state { tier = state, reserved_blocks = true, bulk_data = forbidden } : !tier.vol<state>
     %nv = tier.vol @fast_stage { tier = stage, removable = false } : !tier.vol<stage>
     %tape = tier.vol @cold_tape { tier = cold, removable = true } : !tier.vol<cold>
 
-    net.nfs_export @exp(%ib, %nv) { fabric = %ib, version = 3, fsid = "bio-stage-1" }
-    hw.fleet @rack_alpha { desired_state_model = single_engine, members = [@N1, @N2] }
+    net.nfs_export @exp(%mgmt, %nv) { fabric = %mgmt, version = 3, fsid = "bio-stage-1" }
+    hw.fleet @rack_alpha { placement_model = exclusive, members = [@N1, @N2] }
 
-    %raw = tier.pack @fold_weights { tier = cold } : !tier.bytes<cold, weight>
-    %stg = tier.stage(%raw) { dest = %nv, kind = weight, path = "stage:fold" } : !tier.bytes<stage, weight>
-
-    ctrl.engine @alphafold(%stg) { nodes = [@N1, @N2], fabric = %ib, weights = %stg }
-    ctrl.engine @alt_fold(%stg) { fabric = %ib, weights = %stg }
-
-    ctrl.window_swap @nightly_alt {
-      nodes = [@N1, @N2],
-      target_engine = @alt_fold,
-      restore_engine = @alphafold,
-      park_wake_via = outbox_relay
-    }
+    %raw = tier.pack @fold_blobs { tier = cold } : !tier.bytes<cold, bulk>
+    %stg = tier.stage(%raw) { dest = %nv, kind = bulk, path = "stage:fold" } : !tier.bytes<stage, bulk>
+    ctrl.engine @alphafold(%stg) { nodes = [@N1, @N2], fabric = %mgmt, data = %stg }
 
     tool.def @microscope_inspect {
       access = read_only,
@@ -37,7 +27,7 @@ module @bio_lab {
     }
 
     work.agent @lab_console {
-      role = operator_voice,
+      trust = untrusted,
       caps = [!cap.status_read],
       forbids = [!eff.shell, !eff.root_op]
     }

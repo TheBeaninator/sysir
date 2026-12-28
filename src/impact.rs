@@ -152,7 +152,7 @@ fn collect_defined_names(op: &Op, out: &mut BTreeSet<String>) {
     if let Some(s) = &op.symbol {
         out.insert(s.clone());
     }
-    // hw.fleet declares its member node symbols (@A..@G)
+    // hw.fleet declares its member node symbols (e.g. @N1, @N2, ...)
     if op.dialect == "hw" && op.name == "fleet" {
         if let Some(members) = op.attr("members").and_then(|v| v.as_list()) {
             for m in members {

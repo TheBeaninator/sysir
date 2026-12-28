@@ -13,9 +13,9 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "passes" => {
-            println!("{:<6} {:<26} {}", "CODE", "PASS", "INVARIANT");
+            println!("{:<6} {:<15} {:<30} {}", "CODE", "PROFILE", "PASS", "INVARIANT");
             for p in verify::PASSES {
-                println!("{:<6} {:<26} {}", p.code, p.name, p.summary);
+                println!("{:<6} {:<15} {:<30} {}", p.code, p.profile, p.name, p.summary);
             }
             ExitCode::SUCCESS
         }
@@ -68,8 +68,9 @@ fn main() -> ExitCode {
                 );
                 ExitCode::from(1)
             } else {
+                let active_total = report.active_passes().len();
                 let vacuous = report.vacuous_passes();
-                let exercised_count = verify::PASSES.len() - vacuous.len();
+                let exercised_count = active_total - vacuous.len();
                 let sorry_note = if report.sorrys.is_empty() {
                     String::new()
                 } else {
@@ -77,20 +78,22 @@ fn main() -> ExitCode {
                 };
                 if vacuous.is_empty() {
                     println!(
-                        "ok: @{} passed ({}/{} passes exercised, 0 vacuous{})",
+                        "ok: @{} passed ({}/{} active passes exercised, 0 vacuous; profiles=[{}]{})",
                         module.name,
                         exercised_count,
-                        verify::PASSES.len(),
+                        active_total,
+                        report.active_profiles.join(", "),
                         sorry_note
                     );
                 } else {
                     println!(
-                        "ok: @{} passed ({}/{} passes exercised; {} vacuous: {}{})",
+                        "ok: @{} passed ({}/{} active passes exercised; {} vacuous: {}; profiles=[{}]{})",
                         module.name,
                         exercised_count,
-                        verify::PASSES.len(),
+                        active_total,
                         vacuous.len(),
                         vacuous.join(", "),
+                        report.active_profiles.join(", "),
                         sorry_note
                     );
                 }
@@ -253,12 +256,12 @@ fn main() -> ExitCode {
                         .iter()
                         .any(|n| n.code == s.code && n.op_label == s.op_label);
                     if !still_open {
-                        let card = s
-                            .fix_card
+                        let ticket = s
+                            .ticket
                             .as_deref()
                             .map(|c| format!(" [via {}]", c))
                             .unwrap_or_default();
-                        println!("  [CLOSED] sorry[{}] on {}: {}{}", s.code, s.op_label, s.reason, card);
+                        println!("  [CLOSED] sorry[{}] on {}: {}{}", s.code, s.op_label, s.reason, ticket);
                     }
                 }
                 for n in &new_rep.sorrys {

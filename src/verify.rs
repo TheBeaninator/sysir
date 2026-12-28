@@ -5,6 +5,7 @@ use crate::span::{Diagnostic, Severity, Span};
 
 pub struct PassInfo {
     pub code: &'static str,
+    pub profile: &'static str,
     pub name: &'static str,
     pub summary: &'static str,
 }
@@ -14,7 +15,7 @@ pub struct SorryEntry {
     pub code: String,
     pub op_label: String,
     pub reason: String,
-    pub fix_card: Option<String>,
+    pub ticket: Option<String>,
     pub span: Span,
 }
 
@@ -22,6 +23,8 @@ pub struct VerifyReport {
     pub diags: Vec<Diagnostic>,
     /// Active `sorry` entries that discharged a real violation on their op
     pub sorrys: Vec<SorryEntry>,
+    /// Active profile names evaluated for this module
+    pub active_profiles: Vec<String>,
     /// Pass code -> number of ops exercised by that pass
     pub exercised: BTreeMap<&'static str, usize>,
 }
@@ -34,125 +37,173 @@ impl VerifyReport {
             .collect()
     }
 
-    pub fn vacuous_passes(&self) -> Vec<&'static str> {
+    pub fn active_passes(&self) -> Vec<&'static PassInfo> {
         PASSES
             .iter()
+            .filter(|p| self.active_profiles.iter().any(|ap| ap == p.profile))
+            .collect()
+    }
+
+    pub fn vacuous_passes(&self) -> Vec<&'static str> {
+        self.active_passes()
+            .into_iter()
             .filter(|p| self.exercised.get(p.code).copied().unwrap_or(0) == 0)
             .map(|p| p.code)
             .collect()
     }
 }
 
+pub const ALL_PROFILES: &[&str] = &[
+    "core",
+    "storage-net",
+    "hpc-rdma",
+    "ops-resilience",
+    "ai-agents",
+];
+
 pub const PASSES: &[PassInfo] = &[
-    PassInfo {
-        code: "E001",
-        name: "no-cold-serve",
-        summary: "No ctrl.engine accepts !tier.bytes<cold> (direct, aliased, or @symbol)",
-    },
-    PassInfo {
-        code: "E002",
-        name: "no-cold-sync",
-        summary: "No ctrl.*, work.*, or deploy.* op emits !eff.io_sync<cold>",
-    },
-    PassInfo {
-        code: "E003",
-        name: "state-weight-free",
-        summary: "No weight volume or weight payload targets the state tier",
-    },
-    PassInfo {
-        code: "E004",
-        name: "removable-soft-dep",
-        summary: "No deploy.unit has a hard requires on a removable volume",
-    },
-    PassInfo {
-        code: "E005",
-        name: "unique-fsid",
-        summary: "Every net.nfs_export has a unique fsid",
-    },
-    PassInfo {
-        code: "E006",
-        name: "nfs-v3-rail",
-        summary: "Every NFS export/mount on a RoCE/100Gbps rail uses version = 3",
-    },
-    PassInfo {
-        code: "E007",
-        name: "nfs-inode-safe",
-        summary: "Every NFS-executed deploy.publish forbids rename (new_name or copy_in_place only)",
-    },
-    PassInfo {
-        code: "E008",
-        name: "rdma-lock",
-        summary: "net.mutate_nic on a RoCE fabric requires active-RDMA exclusion guard",
-    },
+    // --- core (always active) ---
     PassInfo {
         code: "E009",
+        profile: "core",
         name: "linear-window-debt",
         summary: "Linear !lin<!ctrl.hold> and !lin<!tier.restore_debt> tracked across regions; protected placements immutable",
     },
     PassInfo {
         code: "E010",
-        name: "airgap-seal",
-        summary: "Inside cap.region @airgap { egress = none }, no op emits or grants !eff.net_egress",
+        profile: "core",
+        name: "egress-region-seal",
+        summary: "Inside cap.region { egress = none }, no op emits or grants !eff.net_egress",
     },
     PassInfo {
         code: "E011",
+        profile: "core",
         name: "cap-isolation",
-        summary: "Agents cannot grant forbidden effects; role=operator_voice forbids shell/root; daemon root ops must be in declared cap.closed_set",
-    },
-    PassInfo {
-        code: "E012",
-        name: "bounded-repair",
-        summary: "Capped ctrl.detector escalates to open_diagnosis_card; work.warning closes via fresh probe + card_id",
-    },
-    PassInfo {
-        code: "E013",
-        name: "quarantine-evidence",
-        summary: "ctrl.quarantine requires hw_fault or persistent_3x evidence and checks announcements",
+        summary: "Agents cannot grant forbidden effects; trust=untrusted forbids shell/root; daemon root ops must be in cap.closed_set",
     },
     PassInfo {
         code: "E014",
+        profile: "core",
         name: "no-raw-mount-literal",
-        summary: "No literal raw volume mount paths in module attrs, op attrs, or type args (resolve via role:subpath)",
-    },
-    PassInfo {
-        code: "E015",
-        name: "worker-serve-model",
-        summary: "Single-engine DesiredState forbids co-residency; lease pools forbid always_on preemption & 0-quorum starvation",
-    },
-    PassInfo {
-        code: "E016",
-        name: "tool-sandbox-path-guard",
-        summary: "Path-taking tool.def ops require safe path_allowlist (no root/state/restricted), blocks_restricted/blocks_holdouts = true, and kernel_openat2_no_symlinks = true",
-    },
-    PassInfo {
-        code: "E017",
-        name: "cross-family-hard-exclusion",
-        summary: "Cache-aware routing with cross-family review must set hard_exclude_author_family = true via thread_metadata",
+        summary: "No forbidden raw mount literals in module attrs, op attrs, or type args (resolve via role:subpath)",
     },
     PassInfo {
         code: "E018",
+        profile: "core",
         name: "phantom-node-reference",
         summary: "Every node referenced in engines, windows, lease pools, or adapter pools must exist in declared hardware",
     },
     PassInfo {
+        code: "E022",
+        profile: "core",
+        name: "runtime-enforcement-safety",
+        summary: "Mechanism-agnostic cap.enforce validates target/mode, requires active anti_lockout + rollback, and enforces forbids",
+    },
+    // --- storage-net ---
+    PassInfo {
+        code: "E001",
+        profile: "storage-net",
+        name: "no-cold-serve",
+        summary: "No ctrl.engine serves directly from !tier.bytes<cold> (direct, aliased, or @symbol)",
+    },
+    PassInfo {
+        code: "E002",
+        profile: "storage-net",
+        name: "no-cold-sync",
+        summary: "No ctrl.*, work.*, or deploy.* op emits !eff.io_sync<cold>",
+    },
+    PassInfo {
+        code: "E003",
+        profile: "storage-net",
+        name: "state-bulk-free",
+        summary: "No bulk/artifact volume or payload targets the metadata/WAL state tier",
+    },
+    PassInfo {
+        code: "E004",
+        profile: "storage-net",
+        name: "removable-soft-dep",
+        summary: "No deploy.unit has a hard requires on a removable volume",
+    },
+    PassInfo {
+        code: "E005",
+        profile: "storage-net",
+        name: "unique-fsid",
+        summary: "Every net.nfs_export has a unique deterministic fsid",
+    },
+    PassInfo {
+        code: "E007",
+        profile: "storage-net",
+        name: "nfs-inode-safe",
+        summary: "Every NFS-executed deploy.publish forbids rename (new_name or copy_in_place only)",
+    },
+    PassInfo {
         code: "E019",
-        name: "state-and-window-contract",
-        summary: "State volumes forbid -m 0 / -m0; scheduled swap windows require declared restore_engine and non-privileged park_wake_via",
+        profile: "storage-net",
+        name: "fs-reserved-blocks",
+        summary: "State volumes must retain root reserved blocks (forbids -m 0 / -m0)",
+    },
+    // --- hpc-rdma ---
+    PassInfo {
+        code: "E006",
+        profile: "hpc-rdma",
+        name: "nfs-v3-rdma",
+        summary: "Every NFS export/mount on an RDMA fabric pins version = 3",
+    },
+    PassInfo {
+        code: "E008",
+        profile: "hpc-rdma",
+        name: "rdma-nic-lock",
+        summary: "net.mutate_nic on an RDMA fabric requires an active-RDMA exclusion guard",
+    },
+    PassInfo {
+        code: "E015",
+        profile: "hpc-rdma",
+        name: "placement-and-lease-quorum",
+        summary: "Exclusive placement_model forbids co-residency; lease pools forbid always_on preemption & 0-quorum starvation",
+    },
+    PassInfo {
+        code: "E023",
+        profile: "hpc-rdma",
+        name: "swap-window-contract",
+        summary: "Scheduled swap windows require a declared restore_engine and non-privileged park_wake_via",
+    },
+    // --- ops-resilience ---
+    PassInfo {
+        code: "E012",
+        profile: "ops-resilience",
+        name: "bounded-repair",
+        summary: "Capped ctrl.detector must escalate; work.warning must close via fresh_probe + incident_id",
+    },
+    PassInfo {
+        code: "E013",
+        profile: "ops-resilience",
+        name: "quarantine-evidence",
+        summary: "ctrl.quarantine requires hw_fault or persistent_3x evidence and checks planned announcements",
+    },
+    // --- ai-agents ---
+    PassInfo {
+        code: "E016",
+        profile: "ai-agents",
+        name: "tool-sandbox-path-guard",
+        summary: "Path-taking tool.def ops require safe path_allowlist, blocks_restricted = true, and kernel_openat2_no_symlinks = true",
+    },
+    PassInfo {
+        code: "E017",
+        profile: "ai-agents",
+        name: "cross-family-hard-exclusion",
+        summary: "Cache-aware routing with cross-family review must set hard_exclude_author_family = true via thread_metadata",
     },
     PassInfo {
         code: "E020",
+        profile: "ai-agents",
         name: "tool-single-source-hoist",
-        summary: "tool.def requires access tier and actionable error_contract; tool.hoist forbids duplicated hardcoded_tools lists",
+        summary: "tool.def requires access tier and actionable error_contract; tool.hoist forbids hardcoded_tools and checks typed from",
     },
     PassInfo {
         code: "E021",
+        profile: "ai-agents",
         name: "tool-sampler-and-refusal-bound",
-        summary: "tool.hoist requires filter_at = sampler (eliminate 403s structurally) and bounded refusal_breaker (1..=5)",
-    },
-    PassInfo {
-        code: "E022",
-        name: "runtime-enforcement-safety",
-        summary: "Mechanism-agnostic cap.enforce requires valid target/mode, active anti_lockout + rollback, and enforces its forbids set across the target region",
+        summary: "tool.hoist requires filter_at = sampler (eliminate 403s structurally) and refusal_breaker in 1..=5",
     },
 ];
 
@@ -167,58 +218,36 @@ fn is_known_op(dialect: &str, name: &str) -> bool {
             | ("cap", "airlock" | "region" | "closed_set" | "enforce")
             | ("deploy", "factory" | "unit" | "publish" | "netboot")
             | ("ctrl", "engine" | "daemon" | "detector" | "quarantine" | "router" | "window_open" | "window_release" | "window_swap")
-            | ("work", "kanban" | "runtime" | "agent" | "warning" | "review" | "rap_provider" | "adapter_pool")
-            | ("tool", "def" | "hoist")
+            | ("work", "tracker" | "runtime" | "agent" | "warning" | "review" | "adapter_pool")
+            | ("tool", "provider" | "def" | "hoist")
     )
 }
 
 struct Index {
-    /// All declared @symbol names (ops + hw.fleet members)
     declared_syms: HashSet<String>,
-    /// Declared engine symbols (ctrl.engine)
     declared_engines: HashSet<String>,
-    /// Declared RAP provider symbols (work.rap_provider)
-    declared_rap_providers: HashSet<String>,
-    /// Declared tool symbols (tool.def)
+    declared_tool_providers: HashSet<String>,
     declared_tools: HashSet<String>,
-    /// Declared deploy.unit / ctrl.daemon symbols (valid anti_lockout targets)
     declared_services: HashSet<String>,
-    /// Declared cap.region / hw.node / hw.fleet symbols (valid cap.enforce targets)
     declared_enforce_targets: HashSet<String>,
-    /// Region symbol -> forbidden effects from cap.enforce targeting that region
     enforced_region_forbids: HashMap<String, Vec<TypeExpr>>,
-    /// Values/symbols that carry cold-tier bytes (transitively computed)
     cold_bytes: HashSet<String>,
-    /// Volume names/values that are removable = true
     removable_vols: HashSet<String>,
-    /// Volume names/values that are state tier
     state_vols: HashSet<String>,
-    /// Volume names/values exported over NFS
     nfs_exported_vols: HashSet<String>,
-    /// Fabric names/values that are RoCE / 100Gbps rail
-    rail_fabrics: HashSet<String>,
-    /// Protected placement names/values (transitively computed)
+    rdma_fabrics: HashSet<String>,
     protected_placements: HashSet<String>,
-    /// Closed root-op sets: symbol/value -> allowed op names
     closed_sets: HashMap<String, HashSet<String>>,
-    /// Declared hardware node symbols (from hw.node and hw.fleet members)
     declared_nodes: HashSet<String>,
-    /// Workers whose DesiredState is single_engine
-    single_engine_workers: HashSet<String>,
-    /// Workers belonging to a dynamic GPU lease pool
+    exclusive_workers: HashSet<String>,
     dynamic_lease_workers: HashSet<String>,
-    /// Lease pools: pool_name -> (nodes, min_serving_quorum, span)
     lease_pools: Vec<(String, HashSet<String>, Option<i64>, Span)>,
-    /// Whether any work.review op requires cross_family = true
     has_cross_family_review: bool,
-    /// Active engine count per worker node: worker -> Vec<(engine_name, always_on, span)>
     worker_engines: HashMap<String, Vec<(String, bool, Span)>>,
-    /// Engine node sets: engine_name -> (nodes, always_on, span)
     engine_pools: Vec<(String, HashSet<String>, bool, Span)>,
-    /// Forbidden raw mount path prefixes (configurable via module attr `forbid_mount_prefixes`)
     forbid_mount_prefixes: Vec<String>,
-    /// Restricted path substrings blocked from sandbox tool allowlists (configurable via module attr `restricted_paths`)
     restricted_paths: Vec<String>,
+    active_profiles: HashSet<String>,
 }
 
 impl Index {
@@ -239,12 +268,43 @@ impl Index {
             .and_then(|a| a.value.as_list())
             .map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| vec!["holdouts".to_string(), "state:".to_string(), "secrets".to_string()]);
+            .unwrap_or_else(|| vec!["secrets".to_string(), "state:".to_string(), "restricted".to_string()]);
+
+        let mut active_profiles: HashSet<String> = HashSet::new();
+        active_profiles.insert("core".to_string());
+        if let Some(list) = m
+            .attrs
+            .iter()
+            .find(|a| a.key == "profiles")
+            .and_then(|a| a.value.as_list())
+        {
+            for item in list {
+                if let Some(p) = item.as_str() {
+                    if ALL_PROFILES.contains(&p) {
+                        active_profiles.insert(p.to_string());
+                    } else {
+                        diags.push(
+                            Diagnostic::error(
+                                "E000",
+                                "well-formed",
+                                format!("unknown profile '{}' (expected one of {:?})", p, ALL_PROFILES),
+                                m.span,
+                            ),
+                        );
+                    }
+                }
+            }
+        } else {
+            // Default: all profiles active if module omits `profiles = [...]`
+            for p in ALL_PROFILES {
+                active_profiles.insert((*p).to_string());
+            }
+        }
 
         let mut idx = Self {
             declared_syms: HashSet::new(),
             declared_engines: HashSet::new(),
-            declared_rap_providers: HashSet::new(),
+            declared_tool_providers: HashSet::new(),
             declared_tools: HashSet::new(),
             declared_services: HashSet::new(),
             declared_enforce_targets: HashSet::new(),
@@ -253,11 +313,11 @@ impl Index {
             removable_vols: HashSet::new(),
             state_vols: HashSet::new(),
             nfs_exported_vols: HashSet::new(),
-            rail_fabrics: HashSet::new(),
+            rdma_fabrics: HashSet::new(),
             protected_placements: HashSet::new(),
             closed_sets: HashMap::new(),
             declared_nodes: HashSet::new(),
-            single_engine_workers: HashSet::new(),
+            exclusive_workers: HashSet::new(),
             dynamic_lease_workers: HashSet::new(),
             lease_pools: Vec::new(),
             has_cross_family_review: false,
@@ -265,20 +325,18 @@ impl Index {
             engine_pools: Vec::new(),
             forbid_mount_prefixes,
             restricted_paths,
+            active_profiles,
         };
 
-        // Pass 0a: Core well-formedness (known ops, duplicate attrs, SSA scope & def-use, unique @symbols)
         let mut ssa_scope: HashSet<String> = HashSet::new();
         let mut seen_syms: HashMap<String, Span> = HashMap::new();
         check_well_formed_region(&m.ops, &mut ssa_scope, &mut seen_syms, diags);
 
-        // Pass 0b: Index declarations and build alias edges for transitive taint
-        let mut alias_edges: Vec<(String, String)> = Vec::new(); // (src, dst)
+        let mut alias_edges: Vec<(String, String)> = Vec::new();
         for op in &m.ops {
             idx.visit(op, &mut alias_edges);
         }
 
-        // Fixed-point transitive propagation for cold_bytes and protected_placements
         let mut changed = true;
         while changed {
             changed = false;
@@ -295,12 +353,16 @@ impl Index {
         idx
     }
 
+    fn profile_on(&self, profile: &str) -> bool {
+        self.active_profiles.contains(profile)
+    }
+
     fn visit(&mut self, op: &Op, alias_edges: &mut Vec<(String, String)>) {
         if let Some(sym) = &op.symbol {
             self.declared_syms.insert(sym.clone());
             match (op.dialect.as_str(), op.name.as_str()) {
-                ("work", "rap_provider") => {
-                    self.declared_rap_providers.insert(sym.clone());
+                ("tool", "provider") => {
+                    self.declared_tool_providers.insert(sym.clone());
                 }
                 ("tool", "def") => {
                     self.declared_tools.insert(sym.clone());
@@ -330,7 +392,6 @@ impl Index {
             }
         }
 
-        // Record alias edges for core.alias or pass-through ops
         if op.dialect == "core" && op.name == "alias" {
             for arg in &op.operands {
                 for dst in op_names(op) {
@@ -339,7 +400,6 @@ impl Index {
             }
         }
 
-        // Cold bytes sources
         let produces_cold = op_result_has_tier(op, "cold")
             || ((op.dialect == "tier" && op.name == "pack")
                 && op.attr("tier").and_then(|v| v.as_str()) == Some("cold"));
@@ -349,7 +409,6 @@ impl Index {
             }
         }
 
-        // Index volumes
         if op.dialect == "tier" && op.name == "vol" {
             let is_rem = op.attr("removable").and_then(|v| v.as_bool()).unwrap_or(false);
             let is_state = op.attr("tier").and_then(|v| v.as_str()) == Some("state")
@@ -364,7 +423,6 @@ impl Index {
             }
         }
 
-        // Index NFS exported volumes
         if op.dialect == "net" && op.name == "nfs_export" {
             for arg in &op.operands {
                 self.nfs_exported_vols.insert(arg.name().to_string());
@@ -374,26 +432,19 @@ impl Index {
             }
         }
 
-        // Index fabrics (roce = false is NOT a RoCE rail!)
         if op.dialect == "net" && op.name == "fabric" {
-            let roce_enabled = match op.attr("roce") {
+            let rdma_on = match op.attr("rdma") {
                 Some(AttrValue::Bool(b)) => *b,
                 Some(AttrValue::Map(_)) => true,
                 _ => false,
-            };
-            let is_100g = op
-                .attr("speed")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("100Gbps"))
-                .unwrap_or(false);
-            if roce_enabled || is_100g {
+            } || op.attr("transport").and_then(|v| v.as_str()) == Some("rdma");
+            if rdma_on {
                 for name in op_names(op) {
-                    self.rail_fabrics.insert(name);
+                    self.rdma_fabrics.insert(name);
                 }
             }
         }
 
-        // Index protected placements
         if op.dialect == "tier" && op.name == "placement" {
             let prot = op.attr("protected").and_then(|v| v.as_bool()).unwrap_or(false)
                 || op_result_type_has_arg(op, "placement", "protected");
@@ -404,7 +455,6 @@ impl Index {
             }
         }
 
-        // Index closed root-op sets
         if op.dialect == "cap" && op.name == "closed_set" {
             let mut set = HashSet::new();
             if let Some(items) = op.attr("ops").and_then(|v| v.as_list()) {
@@ -419,21 +469,20 @@ impl Index {
             }
         }
 
-        // Index declared hardware nodes & fleet DesiredState model
         if op.dialect == "hw" && op.name == "node" {
             if let Some(sym) = &op.symbol {
                 self.declared_nodes.insert(sym.clone());
             }
         }
         if op.dialect == "hw" && op.name == "fleet" {
-            let single = op.attr("desired_state_model").and_then(|v| v.as_str()) == Some("single_engine");
+            let exclusive = op.attr("placement_model").and_then(|v| v.as_str()) == Some("exclusive");
             if let Some(members) = op.attr("members").and_then(|v| v.as_list()) {
                 for m in members {
                     if let AttrValue::Symbol(s) = m {
                         self.declared_nodes.insert(s.clone());
                         self.declared_syms.insert(s.clone());
-                        if single {
-                            self.single_engine_workers.insert(s.clone());
+                        if exclusive {
+                            self.exclusive_workers.insert(s.clone());
                         }
                     }
                 }
@@ -489,17 +538,16 @@ impl Index {
         }
     }
 
-    fn is_rail_ref(&self, val: &AttrValue) -> bool {
+    fn is_rdma_ref(&self, val: &AttrValue) -> bool {
         match val {
             AttrValue::Value(v) | AttrValue::Symbol(v) | AttrValue::Ident(v) | AttrValue::Str(v) => {
-                self.rail_fabrics.contains(v)
+                self.rdma_fabrics.contains(v)
             }
             _ => false,
         }
     }
 }
 
-/// Pass 0: Core IR well-formedness (known ops, duplicate attrs, SSA def-use & uniqueness, unique @symbols).
 fn check_well_formed_region(
     ops: &[Op],
     parent_ssa: &HashSet<String>,
@@ -509,7 +557,6 @@ fn check_well_formed_region(
     let mut local_ssa = parent_ssa.clone();
 
     for op in ops {
-        // 1. Closed dialect/op schema
         if !is_known_op(&op.dialect, &op.name) {
             diags.push(
                 Diagnostic::error(
@@ -522,7 +569,6 @@ fn check_well_formed_region(
             );
         }
 
-        // 2. Duplicate attribute keys
         let mut seen_keys: HashSet<&str> = HashSet::new();
         for a in &op.attrs {
             if !seen_keys.insert(a.key.as_str()) {
@@ -538,7 +584,6 @@ fn check_well_formed_region(
             }
         }
 
-        // 3. Unique @symbol definitions
         if let Some(sym) = &op.symbol {
             if seen_syms.contains_key(sym) {
                 diags.push(
@@ -555,7 +600,6 @@ fn check_well_formed_region(
             }
         }
 
-        // 4. Check SSA %val operands and attr references are already defined (dominance / no use-before-def)
         for arg in &op.operands {
             if let Operand::Value(v, sp) = arg {
                 if !local_ssa.contains(v) {
@@ -575,7 +619,6 @@ fn check_well_formed_region(
             check_attr_ssa_refs(&a.value, &local_ssa, a.span, diags);
         }
 
-        // 5. Define SSA results (forbid shadowing/redefinition in scope)
         for r in &op.results {
             if !local_ssa.insert(r.clone()) {
                 diags.push(
@@ -590,7 +633,6 @@ fn check_well_formed_region(
             }
         }
 
-        // 6. Recurse into child region with dominating SSA values
         if !op.region.is_empty() {
             check_well_formed_region(&op.region, &local_ssa, seen_syms, diags);
         }
@@ -748,9 +790,12 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
 
     let idx = Index::build(m, &mut diags);
 
-    // E014 on Module.attrs (skip the policy declarations themselves)
+    // E014 on Module.attrs (skip policy declarations themselves)
     for a in &m.attrs {
-        if a.key == "forbid_mount_prefixes" || a.key == "restricted_paths" {
+        if matches!(
+            a.key.as_str(),
+            "forbid_mount_prefixes" | "restricted_paths" | "profiles"
+        ) {
             continue;
         }
         *exercised.entry("E014").or_default() += 1;
@@ -773,60 +818,59 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
         check_op(op, &idx, false, &empty_forbids, &mut seen_fsids, &mut exercised, &mut diags);
     }
 
-    // E009: True recursive linear resource tracker across regions
+    // E009: True recursive linear resource tracker across regions (core)
     let mut linear = LinearState::default();
     check_linear_region(&m.ops, &idx, &mut linear, &mut exercised, &mut diags);
     linear.check_leaks(&mut diags);
 
-    // E015: module-wide multi-engine, dynamic-lease preemption, and 0-quorum starvation checks
-    for (worker, engines) in &idx.worker_engines {
-        *exercised.entry("E015").or_default() += 1;
-        if engines.len() > 1 && idx.single_engine_workers.contains(worker) {
-            let names: Vec<&str> = engines.iter().map(|(n, _, _)| n.as_str()).collect();
-            diags.push(
-                Diagnostic::error(
-                    "E015",
-                    "worker-serve-model",
-                    format!(
-                        "worker @{} has desired_state_model = single_engine but {} concurrent engines target it: [{}]",
-                        worker,
-                        engines.len(),
-                        names.join(", ")
-                    ),
-                    engines[1].2,
-                )
-                .with_help("upgrade DesiredState::Serve to multi-slot Vec<EngineSlot> or move co-resident engines off single_engine workers"),
-            );
-        }
-        if idx.dynamic_lease_workers.contains(worker) {
-            for (eng, always_on, sp) in engines {
-                if *always_on {
-                    diags.push(
-                        Diagnostic::error(
-                            "E015",
-                            "worker-serve-model",
-                            format!(
-                                "worker @{} is in hw.lease_pool (mutually exclusive with Serve) yet hosts always_on engine @{}",
-                                worker, eng
-                            ),
-                            *sp,
-                        )
-                        .with_help("remove @worker from dynamic hw.lease_pool or mark the engine tolerant of lease preemption"),
-                    );
+    // E015: placement model & lease quorum (hpc-rdma)
+    if idx.profile_on("hpc-rdma") {
+        for (worker, engines) in &idx.worker_engines {
+            *exercised.entry("E015").or_default() += 1;
+            if engines.len() > 1 && idx.exclusive_workers.contains(worker) {
+                let names: Vec<&str> = engines.iter().map(|(n, _, _)| n.as_str()).collect();
+                diags.push(
+                    Diagnostic::error(
+                        "E015",
+                        "placement-and-lease-quorum",
+                        format!(
+                            "worker @{} has placement_model = exclusive but {} concurrent engines target it: [{}]",
+                            worker,
+                            engines.len(),
+                            names.join(", ")
+                        ),
+                        engines[1].2,
+                    )
+                    .with_help("set placement_model = shared on co-resident fleets or move extra engines to another node"),
+                );
+            }
+            if idx.dynamic_lease_workers.contains(worker) {
+                for (eng, always_on, sp) in engines {
+                    if *always_on {
+                        diags.push(
+                            Diagnostic::error(
+                                "E015",
+                                "placement-and-lease-quorum",
+                                format!(
+                                    "worker @{} is in hw.lease_pool (mutually exclusive with serving) yet hosts always_on engine @{}",
+                                    worker, eng
+                                ),
+                                *sp,
+                            )
+                            .with_help("remove the worker from dynamic hw.lease_pool or mark the engine tolerant of lease preemption"),
+                        );
+                    }
                 }
             }
         }
-    }
-    // Check 0-quorum starvation: if every node of an engine pool is in a lease_pool, require min_serving_quorum >= 1
-    for (pool_name, lease_nodes, min_q, pool_span) in &idx.lease_pools {
-        *exercised.entry("E015").or_default() += 1;
-        for (eng_name, eng_nodes, _always_on, _) in &idx.engine_pools {
-            if !eng_nodes.is_empty() && eng_nodes.is_subset(lease_nodes) {
-                if min_q.unwrap_or(0) < 1 {
+        for (pool_name, lease_nodes, min_q, pool_span) in &idx.lease_pools {
+            *exercised.entry("E015").or_default() += 1;
+            for (eng_name, eng_nodes, _always_on, _) in &idx.engine_pools {
+                if !eng_nodes.is_empty() && eng_nodes.is_subset(lease_nodes) && min_q.unwrap_or(0) < 1 {
                     diags.push(
                         Diagnostic::error(
                             "E015",
-                            "worker-serve-model",
+                            "placement-and-lease-quorum",
                             format!(
                                 "hw.lease_pool @{} covers all nodes of engine @{} without min_serving_quorum >= 1 (can starve pool to 0 nodes)",
                                 pool_name, eng_name
@@ -840,10 +884,7 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
         }
     }
 
-    // Apply Lean-style op-scoped `sorry` declarations:
-    // Each `sorry = { code = "E0XX", reason = "...", fix_card = "..." }` discharges ONLY matching
-    // errors whose span falls within that op, downgrading them to Severity::Sorry.
-    // Unused `sorry` declarations emit a Warning so stale debt is cleaned up as fixes land.
+    // Apply Lean-style op-scoped `sorry` declarations
     let mut declared_sorrys = Vec::new();
     collect_declared_sorrys(&m.ops, &mut declared_sorrys);
     let mut used_sorry_idx: HashSet<usize> = HashSet::new();
@@ -857,8 +898,8 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
             s.code == d.code && d.span.start >= s.op_span.start && d.span.end <= s.op_span.end
         }) {
             d.severity = Severity::Sorry;
-            let suffix = match &decl.fix_card {
-                Some(card) => format!("sorry: {} [fix: {}]", decl.reason, card),
+            let suffix = match &decl.ticket {
+                Some(t) => format!("sorry: {} [fix: {}]", decl.reason, t),
                 None => format!("sorry: {}", decl.reason),
             };
             d.help = Some(suffix);
@@ -867,7 +908,7 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
                     code: decl.code.clone(),
                     op_label: decl.op_label.clone(),
                     reason: decl.reason.clone(),
-                    fix_card: decl.fix_card.clone(),
+                    ticket: decl.ticket.clone(),
                     span: decl.span,
                 });
             }
@@ -890,9 +931,13 @@ pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
         }
     }
 
+    let mut active_profiles: Vec<String> = idx.active_profiles.into_iter().collect();
+    active_profiles.sort();
+
     VerifyReport {
         diags,
         sorrys: active_sorrys,
+        active_profiles,
         exercised,
     }
 }
@@ -901,7 +946,7 @@ struct DeclaredSorry {
     code: String,
     op_label: String,
     reason: String,
-    fix_card: Option<String>,
+    ticket: Option<String>,
     op_span: Span,
     span: Span,
 }
@@ -927,9 +972,9 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
                     .and_then(|a| a.value.as_str())
                     .unwrap_or("known break")
                     .to_string();
-                let fix_card = attrs
+                let ticket = attrs
                     .iter()
-                    .find(|a| a.key == "fix_card")
+                    .find(|a| a.key == "ticket" || a.key == "fix_card")
                     .and_then(|a| a.value.as_str())
                     .map(String::from);
                 if !code.is_empty() {
@@ -937,7 +982,7 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
                         code,
                         op_label: label.clone(),
                         reason,
-                        fix_card,
+                        ticket,
                         op_span: op.span,
                         span: attr_sp,
                     });
@@ -964,7 +1009,7 @@ fn collect_declared_sorrys(ops: &[Op], out: &mut Vec<DeclaredSorry>) {
 fn check_op(
     op: &Op,
     idx: &Index,
-    in_airgap: bool,
+    in_egress_sealed: bool,
     enforced_forbids: &[TypeExpr],
     seen_fsids: &mut HashMap<String, Span>,
     exercised: &mut BTreeMap<&'static str, usize>,
@@ -972,10 +1017,10 @@ fn check_op(
 ) {
     let (effs, caps) = extract_effects_and_caps(op);
 
-    // E001: no-cold-serve (direct, aliased %val, or @symbol)
-    if op.dialect == "ctrl" && op.name == "engine" {
+    // E001: no-cold-serve (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "ctrl" && op.name == "engine" {
         *exercised.entry("E001").or_default() += 1;
-        if let Some(w) = op.attr("weights") {
+        if let Some(w) = op.attr("data").or_else(|| op.attr("weights")) {
             let cold = match w {
                 AttrValue::Type(t) => type_has_tier(t, "cold"),
                 AttrValue::Value(v) | AttrValue::Symbol(v) => idx.cold_bytes.contains(v),
@@ -987,10 +1032,10 @@ fn check_op(
                     Diagnostic::error(
                         "E001",
                         "no-cold-serve",
-                        "ctrl.engine cannot serve weights directly from cold storage",
-                        op.attr_span("weights").unwrap_or(op.span),
+                        "ctrl.engine cannot serve directly from cold storage",
+                        op.attr_span("data").or_else(|| op.attr_span("weights")).unwrap_or(op.span),
                     )
-                    .with_help("stage weights via tier.stage (!tier.bytes<cold> -> !tier.bytes<stage>) or place to worker !tier.bytes<cache> first"),
+                    .with_help("stage data via tier.stage (!tier.bytes<cold> -> !tier.bytes<stage>) or place to !tier.bytes<cache> first"),
                 );
             }
         }
@@ -1003,14 +1048,14 @@ fn check_op(
                         format!("ctrl.engine operand '{}' carries cold-storage tier !tier.bytes<cold>", arg.name()),
                         arg.span(),
                     )
-                    .with_help("stage to NVMe (!tier.bytes<stage>) or worker cache (!tier.bytes<cache>) before serving"),
+                    .with_help("stage to NVMe (!tier.bytes<stage>) or node cache (!tier.bytes<cache>) before serving"),
                 );
             }
         }
     }
 
-    // E002: no-cold-sync (all ctrl.*, work.*, deploy.* ops)
-    if matches!(op.dialect.as_str(), "ctrl" | "work" | "deploy") {
+    // E002: no-cold-sync (storage-net)
+    if idx.profile_on("storage-net") && matches!(op.dialect.as_str(), "ctrl" | "work" | "deploy") {
         *exercised.entry("E002").or_default() += 1;
         if effs.iter().any(|e| effect_matches(e, "io_sync", Some("cold"))) {
             diags.push(
@@ -1020,31 +1065,35 @@ fn check_op(
                     format!("{} cannot perform synchronous I/O on cold storage (!eff.io_sync<cold>)", op.full_name()),
                     op.attr_span("effects").or_else(|| op.attr_span("effect")).unwrap_or(op.span),
                 )
-                .with_help("reference cold evidence by !tier.vol_id and probe asynchronously with a timeout"),
+                .with_help("reference cold artifacts by !tier.vol_id and probe asynchronously with a timeout"),
             );
         }
     }
 
-    // E003: state-weight-free
-    if op.dialect == "tier" && op.name == "vol" {
+    // E003: state-bulk-free (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "tier" && op.name == "vol" {
         *exercised.entry("E003").or_default() += 1;
         let is_state = op.attr("tier").and_then(|v| v.as_str()) == Some("state")
             || op_result_has_tier(op, "state");
-        let allows_weights = op.attr("weights").and_then(|v| v.as_str()) == Some("allowed")
-            || op.attr("weights").and_then(|v| v.as_bool()) == Some(true);
-        if is_state && allows_weights {
+        let bulk_attr = op.attr("bulk_data").or_else(|| op.attr("weights"));
+        let allows_bulk = bulk_attr.and_then(|v| v.as_str()) == Some("allowed")
+            || bulk_attr.and_then(|v| v.as_bool()) == Some(true);
+        if is_state && allows_bulk {
             diags.push(
                 Diagnostic::error(
                     "E003",
-                    "state-weight-free",
-                    "state volume must not allow model weights",
-                    op.attr_span("weights").unwrap_or(op.span),
+                    "state-bulk-free",
+                    "state volume must not allow bulk immutable blobs/artifacts",
+                    op.attr_span("bulk_data").or_else(|| op.attr_span("weights")).unwrap_or(op.span),
                 )
-                .with_help("keep model weights on stage or worker cache volumes"),
+                .with_help("keep bulk artifacts on stage or node cache volumes, away from metadata/WAL state"),
             );
         }
     }
-    if op.dialect == "tier" && (op.name == "stage" || op.name == "place" || op.name == "store") {
+    if idx.profile_on("storage-net")
+        && op.dialect == "tier"
+        && (op.name == "stage" || op.name == "place" || op.name == "store")
+    {
         *exercised.entry("E003").or_default() += 1;
         let dest_is_state = op
             .attr("dest")
@@ -1053,16 +1102,18 @@ fn check_op(
             .unwrap_or(false)
             || op.operands.iter().any(|o| idx.state_vols.contains(o.name()))
             || op_result_has_tier(op, "state");
-        let is_weight = op.attr("kind").and_then(|v| v.as_str()) == Some("weight")
-            || op.name == "stage"
+        let is_bulk = matches!(
+            op.attr("kind").and_then(|v| v.as_str()),
+            Some("bulk") | Some("weight") | Some("artifact")
+        ) || op.name == "stage"
             || op.name == "place"
             || op.operands.iter().any(|o| idx.cold_bytes.contains(o.name()));
-        if dest_is_state && is_weight {
+        if dest_is_state && is_bulk {
             diags.push(
                 Diagnostic::error(
                     "E003",
-                    "state-weight-free",
-                    format!("{} places weight bytes onto a state volume", op.full_name()),
+                    "state-bulk-free",
+                    format!("{} places bulk data onto a state volume", op.full_name()),
                     op.attr_span("dest").unwrap_or(op.span),
                 )
                 .with_help("target a !tier.vol<stage> or !tier.vol<cache> volume instead of state"),
@@ -1070,8 +1121,8 @@ fn check_op(
         }
     }
 
-    // E004: removable-soft-dep
-    if op.dialect == "deploy" && op.name == "unit" {
+    // E004: removable-soft-dep (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "deploy" && op.name == "unit" {
         *exercised.entry("E004").or_default() += 1;
         if let Some(reqs) = op.attr("requires").and_then(|v| v.as_list()) {
             for r in reqs {
@@ -1084,7 +1135,7 @@ fn check_op(
                                 format!("deploy.unit has hard 'requires' on removable volume '{}'", t),
                                 op.attr_span("requires").unwrap_or(op.span),
                             )
-                            .with_help("use soft dependency ('wants') so pulling a USB/removable disk degrades only its direct consumers"),
+                            .with_help("use soft dependency ('wants') so detaching a removable disk degrades only direct consumers"),
                         );
                     }
                 }
@@ -1092,8 +1143,8 @@ fn check_op(
         }
     }
 
-    // E005: unique-fsid
-    if op.dialect == "net" && op.name == "nfs_export" {
+    // E005: unique-fsid (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "net" && op.name == "nfs_export" {
         *exercised.entry("E005").or_default() += 1;
         match op.attr("fsid") {
             Some(v) => {
@@ -1131,29 +1182,32 @@ fn check_op(
         }
     }
 
-    // E006: nfs-v3-rail
-    if op.dialect == "net" && (op.name == "nfs_mount" || op.name == "nfs_export") {
+    // E006: nfs-v3-rdma (hpc-rdma)
+    if idx.profile_on("hpc-rdma")
+        && op.dialect == "net"
+        && (op.name == "nfs_mount" || op.name == "nfs_export")
+    {
         *exercised.entry("E006").or_default() += 1;
-        let on_rail = op.attr("fabric").map(|f| idx.is_rail_ref(f)).unwrap_or(false)
-            || op.operands.iter().any(|o| idx.rail_fabrics.contains(o.name()));
-        if on_rail {
+        let on_rdma = op.attr("fabric").map(|f| idx.is_rdma_ref(f)).unwrap_or(false)
+            || op.operands.iter().any(|o| idx.rdma_fabrics.contains(o.name()));
+        if on_rdma {
             let ver = op.attr("version").and_then(|v| v.as_int());
             if ver != Some(3) {
                 diags.push(
                     Diagnostic::error(
                         "E006",
-                        "nfs-v3-rail",
-                        format!("{} over 100Gbps rail must use NFS version = 3 (found {:?})", op.full_name(), ver),
+                        "nfs-v3-rdma",
+                        format!("{} over RDMA fabric must pin NFS version = 3 (found {:?})", op.full_name(), ver),
                         op.attr_span("version").unwrap_or(op.span),
                     )
-                    .with_help("NFSv4 trunks onto the 2.5Gbps LAN; pin version = 3 on rail mounts/exports"),
+                    .with_help("NFSv4 session trunking can fall back to the management interface; pin version = 3 on RDMA mounts"),
                 );
             }
         }
     }
 
-    // E007: nfs-inode-safe
-    if op.dialect == "deploy" && op.name == "publish" {
+    // E007: nfs-inode-safe (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "deploy" && op.name == "publish" {
         *exercised.entry("E007").or_default() += 1;
         let targets_exported = op
             .attr("dest")
@@ -1179,12 +1233,12 @@ fn check_op(
         }
     }
 
-    // E008: rdma-lock
-    if op.dialect == "net" && op.name == "mutate_nic" {
+    // E008: rdma-nic-lock (hpc-rdma)
+    if idx.profile_on("hpc-rdma") && op.dialect == "net" && op.name == "mutate_nic" {
         *exercised.entry("E008").or_default() += 1;
-        let on_rail = op.attr("fabric").map(|f| idx.is_rail_ref(f)).unwrap_or(false)
-            || op.operands.iter().any(|o| idx.rail_fabrics.contains(o.name()));
-        if on_rail {
+        let on_rdma = op.attr("fabric").map(|f| idx.is_rdma_ref(f)).unwrap_or(false)
+            || op.operands.iter().any(|o| idx.rdma_fabrics.contains(o.name()));
+        if on_rdma {
             let guarded = op
                 .attr("requires_no_active_rdma")
                 .and_then(|v| v.as_bool())
@@ -1193,28 +1247,28 @@ fn check_op(
                 diags.push(
                     Diagnostic::error(
                         "E008",
-                        "rdma-lock",
-                        "net.mutate_nic on a RoCE rail fabric requires requires_no_active_rdma = true",
+                        "rdma-nic-lock",
+                        "net.mutate_nic on an RDMA fabric requires requires_no_active_rdma = true",
                         op.span,
                     )
-                    .with_help("changing NIC pause/PFC/MTU/DCB under live RDMA crashes active TP4 decode"),
+                    .with_help("mutating NIC pause/PFC/MTU/DCB while RDMA queue pairs are active drops live jobs"),
                 );
             }
         }
     }
 
-    // E010: airgap-seal (checks BOTH effects and caps!)
-    let entering_airgap = op.dialect == "cap"
+    // E010: egress-region-seal (core)
+    let entering_sealed = (op.dialect == "cap"
         && op.name == "region"
         && matches!(
             op.attr("egress"),
             Some(AttrValue::Ident(s) | AttrValue::Str(s)) if s == "none" || s == "blocked"
-        )
+        ))
         || (op.dialect == "cap"
             && op.name == "region"
             && op.attr("egress").and_then(|v| v.as_bool()) == Some(false));
-    let now_airgap = in_airgap || entering_airgap;
-    if now_airgap {
+    let now_sealed = in_egress_sealed || entering_sealed;
+    if now_sealed {
         *exercised.entry("E010").or_default() += 1;
         if effs.iter().any(|e| effect_matches(e, "net_egress", None))
             || caps.iter().any(|c| effect_matches(c, "net_egress", None))
@@ -1222,18 +1276,18 @@ fn check_op(
             diags.push(
                 Diagnostic::error(
                     "E010",
-                    "airgap-seal",
-                    format!("{} emits or grants !eff.net_egress inside an air-gapped region", op.full_name()),
+                    "egress-region-seal",
+                    format!("{} emits or grants !eff.net_egress inside an egress-sealed region", op.full_name()),
                     op.attr_span("effects")
                         .or_else(|| op.attr_span("caps"))
                         .unwrap_or(op.span),
                 )
-                .with_help("route external traffic strictly through an explicit cap.airlock outside @airgap"),
+                .with_help("route external traffic strictly through an explicit cap.airlock outside the sealed region"),
             );
         }
     }
 
-    // E011: cap-isolation
+    // E011: cap-isolation (core)
     if op.dialect == "work" && op.name == "agent" {
         *exercised.entry("E011").or_default() += 1;
         let forbids: Vec<&TypeExpr> = op
@@ -1255,11 +1309,8 @@ fn check_op(
                 );
             }
         }
-        // General policy: any operator-facing voice agent (role = operator_voice)
-        // is unconditionally forbidden from holding !eff.shell or !eff.root_op even if `forbids` is omitted.
-        let is_operator_voice =
-            op.attr("role").and_then(|v| v.as_str()) == Some("operator_voice");
-        if is_operator_voice {
+        let is_untrusted = op.attr("trust").and_then(|v| v.as_str()) == Some("untrusted");
+        if is_untrusted {
             let has_shell = caps.iter().chain(effs.iter()).any(|t| effect_matches(t, "shell", None));
             let has_root = caps.iter().chain(effs.iter()).any(|t| effect_matches(t, "root_op", None));
             if has_shell || has_root {
@@ -1268,12 +1319,12 @@ fn check_op(
                         "E011",
                         "cap-isolation",
                         format!(
-                            "work.agent @{} (role = operator_voice) is unconditionally forbidden from holding !eff.shell or !eff.root_op",
+                            "work.agent @{} (trust = untrusted) is unconditionally forbidden from holding !eff.shell or !eff.root_op",
                             op.symbol.as_deref().unwrap_or("?")
                         ),
                         op.span,
                     )
-                    .with_help("keep operator-voice agents restricted to opt-in RPC tools with no shell/root"),
+                    .with_help("restrict untrusted user-facing agents to opt-in RPC tools with no shell/root"),
                 );
             }
         }
@@ -1294,7 +1345,7 @@ fn check_op(
                                             format!("ctrl.daemon invokes root op '{}' not in closed set '{}'", name, root_ref),
                                             op.attr_span("root_ops_used").unwrap_or(op.span),
                                         )
-                                        .with_help("add the typed op to the cap.closed_set or remove it from the daemon"),
+                                        .with_help("add the typed op to cap.closed_set or remove it from the daemon"),
                                     );
                                 }
                             }
@@ -1316,17 +1367,20 @@ fn check_op(
         }
     }
 
-    // E012: bounded-repair
-    if op.dialect == "ctrl" && op.name == "detector" {
+    // E012: bounded-repair (ops-resilience)
+    if idx.profile_on("ops-resilience") && op.dialect == "ctrl" && op.name == "detector" {
         *exercised.entry("E012").or_default() += 1;
         if op.attr("retry_cap").is_some() {
             let esc = op.attr("on_cap_hit").and_then(|v| v.as_str());
-            if esc != Some("open_diagnosis_card") {
+            if !matches!(esc, Some("escalate") | Some("open_incident")) {
                 diags.push(
                     Diagnostic::error(
                         "E012",
                         "bounded-repair",
-                        "ctrl.detector with a retry_cap must set on_cap_hit = open_diagnosis_card",
+                        format!(
+                            "ctrl.detector with retry_cap must set on_cap_hit = escalate | open_incident (found {:?})",
+                            esc
+                        ),
                         op.attr_span("on_cap_hit").unwrap_or(op.span),
                     )
                     .with_help("silent deferral on retry-cap exhaustion hides recurring faults"),
@@ -1334,19 +1388,19 @@ fn check_op(
             }
         }
     }
-    if op.dialect == "work" && op.name == "warning" {
+    if idx.profile_on("ops-resilience") && op.dialect == "work" && op.name == "warning" {
         *exercised.entry("E012").or_default() += 1;
         let lookup = op.attr("lookup").and_then(|v| v.as_str());
         let close_on = op.attr("close_on").and_then(|v| v.as_str());
-        if lookup != Some("card_id") {
+        if lookup != Some("incident_id") {
             diags.push(
                 Diagnostic::error(
                     "E012",
                     "bounded-repair",
-                    format!("work.warning must locate its card via lookup = card_id (found {:?})", lookup),
+                    format!("work.warning must locate its record via lookup = incident_id (found {:?})", lookup),
                     op.attr_span("lookup").unwrap_or(op.span),
                 )
-                .with_help("title search breaks on tokenization and leaves stale warnings open"),
+                .with_help("title search breaks on tokenization and leaves stale alerts open"),
             );
         }
         if close_on != Some("fresh_probe") {
@@ -1357,13 +1411,13 @@ fn check_op(
                     format!("work.warning must close via close_on = fresh_probe (found {:?})", close_on),
                     op.attr_span("close_on").unwrap_or(op.span),
                 )
-                .with_help("never trust saved episode state to close a self-closing warning"),
+                .with_help("never trust cached state to auto-close a self-closing alert"),
             );
         }
     }
 
-    // E013: quarantine-evidence
-    if op.dialect == "ctrl" && op.name == "quarantine" {
+    // E013: quarantine-evidence (ops-resilience)
+    if idx.profile_on("ops-resilience") && op.dialect == "ctrl" && op.name == "quarantine" {
         *exercised.entry("E013").or_default() += 1;
         let ev = op.attr("evidence").and_then(|v| v.as_str());
         let valid_ev = matches!(ev, Some("hw_fault") | Some("persistent_3x"));
@@ -1390,12 +1444,12 @@ fn check_op(
                     "ctrl.quarantine must set check_announcements = true",
                     op.attr_span("check_announcements").unwrap_or(op.span),
                 )
-                .with_help("attribute bursts during announced PLACE writes or restarts as observations, not faults"),
+                .with_help("attribute bursts during announced deployments or cache writes as observations, not faults"),
             );
         }
     }
 
-    // E014: no-raw-mount-literal (attrs + type_sig; skip sorry prose)
+    // E014: no-raw-mount-literal (core)
     for a in &op.attrs {
         if a.key == "sorry" {
             continue;
@@ -1433,12 +1487,14 @@ fn check_op(
         }
     }
 
-    // E016: tool-sandbox-path-guard (unified onto tool.def — closes work.rap_tool bypass!)
-    if op.dialect == "tool" && op.name == "def" {
+    // E016: tool-sandbox-path-guard (ai-agents)
+    if idx.profile_on("ai-agents") && op.dialect == "tool" && op.name == "def" {
         if op.attr("accepts_path").and_then(|v| v.as_bool()) == Some(true) {
             *exercised.entry("E016").or_default() += 1;
-            let blocks_restricted = op.attr("blocks_restricted").and_then(|v| v.as_bool()).unwrap_or(false)
-                || op.attr("blocks_holdouts").and_then(|v| v.as_bool()).unwrap_or(false);
+            let blocks_restricted = op
+                .attr("blocks_restricted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let openat2 = op
                 .attr("kernel_openat2_no_symlinks")
                 .and_then(|v| v.as_bool())
@@ -1462,19 +1518,19 @@ fn check_op(
                         "E016",
                         "tool-sandbox-path-guard",
                         format!(
-                            "tool.def @{} with accepts_path = true requires safe path_allowlist (no '/' or restricted paths), blocks_restricted/blocks_holdouts = true, and kernel_openat2_no_symlinks = true",
+                            "tool.def @{} with accepts_path = true requires safe path_allowlist (no '/' or restricted paths), blocks_restricted = true, and kernel_openat2_no_symlinks = true",
                             op.symbol.as_deref().unwrap_or("?")
                         ),
                         op.span,
                     )
-                    .with_help("use openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS) anchored strictly to sandboxed work/media dirs"),
+                    .with_help("use openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS) anchored strictly to sandboxed work directories"),
                 );
             }
         }
     }
 
-    // E017: cross-family-hard-exclusion (must ride on thread_metadata, not X-Actor-Cap)
-    if op.dialect == "ctrl" && op.name == "router" {
+    // E017: cross-family-hard-exclusion (ai-agents)
+    if idx.profile_on("ai-agents") && op.dialect == "ctrl" && op.name == "router" {
         *exercised.entry("E017").or_default() += 1;
         let cache_aware = op.attr("cache_aware").and_then(|v| v.as_bool()).unwrap_or(false);
         let hard_excl = op
@@ -1491,14 +1547,14 @@ fn check_op(
                         "cache-aware ctrl.router lacks hard_exclude_author_family = true while cross-family work.review is enabled",
                         op.span,
                     )
-                    .with_help("set hard_exclude_author_family = true so warm-KV cost scoring cannot route REVIEW back onto author_model"),
+                    .with_help("set hard_exclude_author_family = true so warm-KV cost scoring cannot route review back onto the author model"),
                 );
-            } else if carrier == Some("x_actor_cap") {
+            } else if carrier == Some("outbound_cap_token") {
                 diags.push(
                     Diagnostic::error(
                         "E017",
                         "cross-family-hard-exclusion",
-                        "hard_exclude_author_family cannot be carried on X-Actor-Cap (outbound RAP token); use exclusion_carrier = thread_metadata",
+                        "hard_exclude_author_family must ride on thread_metadata, not an outbound tool capability token",
                         op.attr_span("exclusion_carrier").unwrap_or(op.span),
                     )
                     .with_help("set exclusion_carrier = thread_metadata on runtime threads spawned for cross-family review"),
@@ -1507,7 +1563,7 @@ fn check_op(
         }
     }
 
-    // E018: phantom-node-reference
+    // E018: phantom-node-reference (core)
     if !idx.declared_nodes.is_empty()
         && ((op.dialect == "ctrl"
             && (op.name == "engine" || op.name == "window_open" || op.name == "window_swap"))
@@ -1534,8 +1590,8 @@ fn check_op(
         }
     }
 
-    // E019: v4-state-and-window-contract
-    if op.dialect == "tier" && op.name == "vol" {
+    // E019: fs-reserved-blocks (storage-net)
+    if idx.profile_on("storage-net") && op.dialect == "tier" && op.name == "vol" {
         let is_state = op.attr("tier").and_then(|v| v.as_str()) == Some("state")
             || op_result_has_tier(op, "state");
         if is_state {
@@ -1550,7 +1606,7 @@ fn check_op(
                 diags.push(
                     Diagnostic::error(
                         "E019",
-                        "state-and-window-contract",
+                        "fs-reserved-blocks",
                         "state volume must retain ext4 root reserved blocks (forbids -m 0 / -m0)",
                         op.span,
                     )
@@ -1559,44 +1615,44 @@ fn check_op(
             }
         }
     }
-    if op.dialect == "ctrl" && op.name == "window_swap" {
-        *exercised.entry("E019").or_default() += 1;
+
+    // E023: swap-window-contract (hpc-rdma)
+    if idx.profile_on("hpc-rdma") && op.dialect == "ctrl" && op.name == "window_swap" {
+        *exercised.entry("E023").or_default() += 1;
         let restore_ref = op.attr("restore_engine").and_then(attr_ref_name);
         let restore_valid = restore_ref
             .map(|r| idx.declared_engines.contains(r))
             .unwrap_or(false);
         let park_via = op.attr("park_wake_via").and_then(attr_ref_name);
-        let valid_park = matches!(
-            park_via,
-            Some("outbox_relay") | Some("scoped_token")
-        ) || park_via.map(|s| idx.declared_syms.contains(s)).unwrap_or(false);
+        let valid_park = matches!(park_via, Some("async_relay") | Some("scoped_token"))
+            || park_via.map(|s| idx.declared_syms.contains(s)).unwrap_or(false);
         if !restore_valid || !valid_park {
             diags.push(
                 Diagnostic::error(
-                    "E019",
-                    "state-and-window-contract",
+                    "E023",
+                    "swap-window-contract",
                     format!(
-                        "ctrl.window_swap @{} must declare a valid restore_engine and non-privileged park_wake_via (outbox_relay | scoped_token | declared relay symbol)",
+                        "ctrl.window_swap @{} must declare a valid restore_engine and non-privileged park_wake_via (async_relay | scoped_token | declared relay)",
                         op.symbol.as_deref().unwrap_or("?")
                     ),
                     op.span,
                 )
-                .with_help("route window park/wake via an outbox relay or scoped token without granting full operator privilege, and pin restore_engine to a declared ctrl.engine"),
+                .with_help("route window park/wake via an async relay or scoped token without granting full operator privilege, and pin restore_engine to a declared ctrl.engine"),
             );
         }
     }
 
-    // E020: tool-single-source-hoist ("describe once, hoist forever" + "errors are instructions")
-    if op.dialect == "tool" && op.name == "def" {
+    // E020 & E021: tool ergonomics (ai-agents)
+    if idx.profile_on("ai-agents") && op.dialect == "tool" && op.name == "def" {
         *exercised.entry("E020").or_default() += 1;
         if let Some(prov) = op.attr("provider").and_then(attr_ref_name) {
-            if !idx.declared_rap_providers.contains(prov) {
+            if !idx.declared_tool_providers.contains(prov) {
                 diags.push(
                     Diagnostic::error(
                         "E020",
                         "tool-single-source-hoist",
                         format!(
-                            "tool.def @{} references undeclared work.rap_provider '{}'",
+                            "tool.def @{} references undeclared tool.provider '{}'",
                             op.symbol.as_deref().unwrap_or("?"),
                             prov
                         ),
@@ -1638,7 +1694,7 @@ fn check_op(
             );
         }
     }
-    if op.dialect == "tool" && op.name == "hoist" {
+    if idx.profile_on("ai-agents") && op.dialect == "tool" && op.name == "hoist" {
         *exercised.entry("E020").or_default() += 1;
         *exercised.entry("E021").or_default() += 1;
 
@@ -1657,12 +1713,11 @@ fn check_op(
             );
         }
 
-        // Strict typing: `from` may ONLY reference declared work.rap_provider or tool.def symbols
         let from_ok = match op.attr("from").and_then(|v| v.as_list()) {
             Some(items) if !items.is_empty() => items.iter().all(|item| {
                 attr_ref_name(item)
                     .map(|s| {
-                        idx.declared_rap_providers.contains(s) || idx.declared_tools.contains(s)
+                        idx.declared_tool_providers.contains(s) || idx.declared_tools.contains(s)
                     })
                     .unwrap_or(false)
             }),
@@ -1674,7 +1729,7 @@ fn check_op(
                     "E020",
                     "tool-single-source-hoist",
                     format!(
-                        "tool.hoist @{} 'from' must reference only declared work.rap_provider or tool.def symbols",
+                        "tool.hoist @{} 'from' must reference only declared tool.provider or tool.def symbols",
                         op.symbol.as_deref().unwrap_or("?")
                     ),
                     op.attr_span("from").unwrap_or(op.span),
@@ -1682,7 +1737,6 @@ fn check_op(
             );
         }
 
-        // E021: tool-sampler-and-refusal-bound ("eliminating errors structurally")
         let filter_at = op.attr("filter_at").and_then(|v| v.as_str());
         if filter_at != Some("sampler") {
             diags.push(
@@ -1713,12 +1767,12 @@ fn check_op(
                     ),
                     op.attr_span("refusal_breaker").unwrap_or(op.span),
                 )
-                .with_help("bound consecutive tool refusals (e.g. refusal_breaker = 3) so loops halt with allowed alternatives"),
+                .with_help("bound consecutive tool refusals (e.g. refusal_breaker = 3) so retry loops halt with allowed alternatives"),
             );
         }
     }
 
-    // E022: runtime-enforcement-safety (mechanism-agnostic cap.enforce — lowers to eBPF/Landlock/seccomp)
+    // E022: runtime-enforcement-safety (core)
     if op.dialect == "cap" && op.name == "enforce" {
         *exercised.entry("E022").or_default() += 1;
         let target_ok = op
@@ -1798,7 +1852,6 @@ fn check_op(
         }
     }
 
-    // E022 region enforcement: check ops inside a cap.enforce-targeted region against its forbids set
     if !enforced_forbids.is_empty() && !(op.dialect == "cap" && op.name == "enforce") {
         for forbidden in enforced_forbids {
             if effs.iter().any(|e| *e == forbidden) || caps.iter().any(|c| *c == forbidden) {
@@ -1820,7 +1873,6 @@ fn check_op(
         }
     }
 
-    // Recurse into child region (augmenting enforced_forbids if this op is targeted by cap.enforce)
     if !op.region.is_empty() {
         let mut child_forbids = enforced_forbids.to_vec();
         if let Some(sym) = &op.symbol {
@@ -1829,7 +1881,7 @@ fn check_op(
             }
         }
         for child in &op.region {
-            check_op(child, idx, now_airgap, &child_forbids, seen_fsids, exercised, diags);
+            check_op(child, idx, now_sealed, &child_forbids, seen_fsids, exercised, diags);
         }
     }
 }
@@ -1889,7 +1941,6 @@ impl LinearState {
     }
 }
 
-/// E009: True recursive linear tracker for !lin<!ctrl.hold> and !lin<!tier.restore_debt>.
 fn check_linear_region(
     ops: &[Op],
     idx: &Index,
@@ -1920,7 +1971,6 @@ fn check_linear_region(
 
         if op.dialect == "tier" && op.name == "displace" {
             *exercised.entry("E009").or_default() += 1;
-            // Reject evicting protected placements (operands, victim, or target)
             for arg in &op.operands {
                 if idx.protected_placements.contains(arg.name()) {
                     diags.push(
@@ -1950,7 +2000,6 @@ fn check_linear_region(
                 }
             }
 
-            // Must bind linear restore debt result
             match op.results.last() {
                 Some(debt) => {
                     st.open_debts.insert(debt.clone(), op.span);
@@ -2042,7 +2091,6 @@ fn check_linear_region(
             }
         }
 
-        // Recurse into nested region with the SAME live linear state so nested releases/restores are tracked!
         if !op.region.is_empty() {
             check_linear_region(&op.region, idx, st, exercised, diags);
         }

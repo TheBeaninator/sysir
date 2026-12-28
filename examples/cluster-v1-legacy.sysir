@@ -1,26 +1,26 @@
-// Example: Honest model of a legacy air-gapped ML cluster with explicit `sorry` debt.
+// Example: Honest model of a legacy cluster with explicit `sorry` debt across all 5 profiles.
 // Run `sysir check examples/cluster-v1-legacy.sysir` to inspect open debt.
 // Run `sysir impact examples/cluster-v1-legacy.sysir examples/cluster-v2-clean.sysir` to see all sorrys closed.
 module @cluster_v1_legacy {
   forbid_mount_prefixes = ["/mnt/raw/"],
-  restricted_paths = ["holdouts", "state:", "secrets"]
+  restricted_paths = ["secrets", "state:", "restricted"]
 } {
   cap.airlock @sync_hub {
     control_channel = "ssh_agent",
     archive_sync = "one_way_pull"
   }
 
-  cap.region @airgap { egress = none, threat_model = "agents_and_bugs" } {
-    hw.switch @rail_sw { pfc_prio = 0, ecn_tc = 0 }
-    %power = hw.relay @pdu { protocol = matter, node_id = 1 }
+  cap.region @isolated_cluster { egress = none, threat_model = "agents_and_bugs" } {
+    hw.switch @rdma_sw { pfc_prio = 0, ecn_tc = 0 }
+    %power = hw.relay @pdu { protocol = redfish, node_id = 1 }
     %therm = hw.thermal_authority { path = "/etc/cluster/thermal.conf" }
 
     %lan = net.fabric @lan { cidr = "192.0.2.0/24", speed = 2.5Gbps }
     %rail = net.fabric @rail {
       cidr = "198.51.100.0/24",
       speed = 100Gbps,
-      switch = @rail_sw,
-      roce = { pfc_prio = 0, ecn_tc = 0, mtu = 9000 }
+      switch = @rdma_sw,
+      rdma = { pfc_prio = 0, ecn_tc = 0, mtu = 9000 }
     }
 
     // Legacy debt 1: state volume formatted with -m 0 (no root reserved blocks)
@@ -28,12 +28,12 @@ module @cluster_v1_legacy {
       tier = state,
       mkfs = "ext4 -m 0",
       reserved_blocks = false,
-      weights = forbidden,
+      bulk_data = forbidden,
       removable = false,
       sorry = {
         code = "E019",
         reason = "legacy state volume formatted with -m 0; DB/WAL can wedge on ENOSPC",
-        fix_card = "MIG-01"
+        ticket = "MIG-01"
       }
     } : !tier.vol<state>
 
@@ -51,7 +51,7 @@ module @cluster_v1_legacy {
       sorry = {
         code = "E014",
         reason = "cold archive mounted under /mnt/raw instead of isolated /archive-vol/<id>",
-        fix_card = "MIG-01"
+        ticket = "MIG-01"
       }
     } : !tier.vol<cold>
 
@@ -69,7 +69,7 @@ module @cluster_v1_legacy {
 
     %ctrl = hw.node @ctrl_0 { role = control }
     %workers = hw.fleet @gpu_fleet {
-      desired_state_model = single_engine,
+      placement_model = exclusive,
       members = [@W1, @W2, @W3, @W4, @W5, @W6]
     }
 
@@ -79,7 +79,7 @@ module @cluster_v1_legacy {
       sorry = {
         code = "E015",
         reason = "missing min_serving_quorum >= 1 on dynamic lease pool",
-        fix_card = "MIG-02"
+        ticket = "MIG-02"
       }
     }
 
@@ -87,31 +87,31 @@ module @cluster_v1_legacy {
     deploy.publish @engine_bins(%vol_stage) { nfs_executed = true, mode = new_name }
     net.mutate_nic @rail_tune(%rail) { fabric = %rail, requires_no_active_rdma = true }
 
-    %cold_pack = tier.pack @raw_weights { kind = weight, tier = cold } : !tier.bytes<cold, weight>
-    %staged = tier.stage(%cold_pack) { dest = %vol_stage, kind = weight, path = "stage:models" } : !tier.bytes<stage, weight>
-    %placed = tier.place(%staged) { dest = cache, fabric = %rail, verify = blake3 } : !tier.bytes<cache, weight>
+    %cold_pack = tier.pack @raw_blobs { kind = bulk, tier = cold } : !tier.bytes<cold, bulk>
+    %staged = tier.stage(%cold_pack) { dest = %vol_stage, kind = bulk, path = "stage:artifacts" } : !tier.bytes<stage, bulk>
+    %placed = tier.place(%staged) { dest = cache, fabric = %rail, verify = blake3 } : !tier.bytes<cache, bulk>
 
-    %engram = tier.placement @pinned_state { protected = true } : !tier.placement<protected>
+    %pinned = tier.placement @pinned_cache { protected = true } : !tier.placement<protected>
     %scratch = tier.placement @eval_cache { protected = false } : !tier.placement<unprotected>
     %hold = ctrl.window_open @maint_win { nodes = [@W1, @W2, @W3, @W4] } : !lin<!ctrl.hold>
     %debt = tier.displace(%hold, %scratch) : !lin<!tier.restore_debt>
     tier.restore(%debt)
     ctrl.window_release(%hold)
 
-    ctrl.engine @primary_tp4(%placed) {
+    ctrl.engine @primary_group(%placed) {
       nodes = [@W1, @W2, @W3, @W4],
       fabric = %rail,
-      weights = %placed,
+      data = %placed,
       steady_state = true
     }
 
     ctrl.engine @fast_pool(%placed) {
       nodes = [@W5, @W6],
       fabric = %rail,
-      weights = %placed
+      data = %placed
     }
 
-    work.rap_provider @legacy_rpc { listen = "127.0.0.1:8090" }
+    tool.provider @legacy_rpc { listen = "127.0.0.1:8090" }
 
     // Legacy debt 4: path tool lacks openat2 no-symlinks guard
     tool.def @file_reader {
@@ -124,19 +124,19 @@ module @cluster_v1_legacy {
       sorry = {
         code = "E016",
         reason = "missing kernel openat2(RESOLVE_IN_ROOT|RESOLVE_NO_SYMLINKS) host guard",
-        fix_card = "MIG-03"
+        ticket = "MIG-03"
       }
     }
 
     // Legacy debt 5 & 6: duplicated hardcoded tool list + invoke-time 403s + no refusal breaker
     %legacy_tools = tool.hoist @legacy_menu {
       from = [@legacy_rpc, @file_reader],
-      hardcoded_tools = ["file_reader", "board_read"],
+      hardcoded_tools = ["file_reader", "tracker_read"],
       filter_at = invoke_only,
       refusal_breaker = 0,
       sorry = [
-        { code = "E020", reason = "hardcoded tool allowlist duplicated in runtime", fix_card = "MIG-03" },
-        { code = "E021", reason = "filters at invoke_only instead of sampler and lacks refusal_breaker", fix_card = "MIG-03" }
+        { code = "E020", reason = "hardcoded tool allowlist duplicated in runtime", ticket = "MIG-03" },
+        { code = "E021", reason = "filters at invoke_only instead of sampler and lacks refusal_breaker", ticket = "MIG-03" }
       ]
     }
 
@@ -149,29 +149,29 @@ module @cluster_v1_legacy {
       sorry = {
         code = "E017",
         reason = "cache-aware router can route review threads back onto author family",
-        fix_card = "MIG-04"
+        ticket = "MIG-04"
       }
     }
 
     // Legacy debt 8: runtime enforcement missing anti_lockout and rollback
     cap.enforce @active_defense {
-      target = @airgap,
+      target = @isolated_cluster,
       mode = enforce,
       sorry = {
         code = "E022",
         reason = "active defense policy missing anti_lockout and rollback contract",
-        fix_card = "MIG-05"
+        ticket = "MIG-05"
       }
     }
 
     %root_ops = cap.closed_set @root_boundary { ops = [power_cycle, restart_unit, detach_cold] }
     ctrl.daemon @supervisor { root_set = %root_ops, root_ops_used = [power_cycle, restart_unit] }
-    ctrl.detector @engine_down { retry_cap = 3, on_cap_hit = open_diagnosis_card }
+    ctrl.detector @engine_down { retry_cap = 3, on_cap_hit = escalate }
     ctrl.quarantine @node_quarantine { evidence = persistent_3x, check_announcements = true }
-    work.kanban @board { db = %vol_state }
-    work.warning @hw_warn { lookup = card_id, close_on = fresh_probe }
+    work.tracker @tracker { db = %vol_state }
+    work.warning @hw_warn { lookup = incident_id, close_on = fresh_probe }
     work.agent @operator_bot {
-      role = operator_voice,
+      trust = untrusted,
       tools = %legacy_tools,
       caps = [!cap.status_read],
       forbids = [!eff.shell, !eff.root_op]

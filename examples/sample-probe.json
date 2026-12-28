@@ -1,0 +1,18 @@
+{
+  "host": "ctrl-0",
+  "nics": [
+    { "name": "eth0", "state": "up", "speed_mbps": 2500 },
+    { "name": "eth1", "state": "up", "speed_mbps": 100000 }
+  ],
+  "gpus": [
+    { "name": "Accelerator-32G", "vram_gib": 32.0 }
+  ],
+  "disks": [
+    { "name": "nvme0n1", "tran": "nvme", "mountpoints": [] },
+    { "name": "nvme0n1p1", "pkname": "nvme0n1", "mountpoints": ["/srv/state-01"] },
+    { "name": "nvme1n1", "tran": "nvme", "mountpoints": [] },
+    { "name": "nvme1n1p1", "pkname": "nvme1n1", "mountpoints": ["/srv/stage-01"] },
+    { "name": "sda", "tran": "usb", "mountpoints": [] },
+    { "name": "sda1", "pkname": "sda", "mountpoints": ["/archive-vol/cold-01"] }
+  ]
+}

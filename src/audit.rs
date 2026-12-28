@@ -149,7 +149,7 @@ fn audit_probe(module: &Module, probe: &Json, findings: &mut Vec<AuditFinding>) 
                     mounted_roles.insert("state".into());
                 } else if is_role_mount(p, "stage") {
                     mounted_roles.insert("stage".into());
-                } else if is_role_mount(p, "ark") {
+                } else if is_role_mount(p, "cold") || is_role_mount(p, "archive") || is_role_mount(p, "backup") {
                     mounted_roles.insert("cold".into());
                 }
                 if tran == "usb" {
@@ -193,22 +193,25 @@ fn audit_probe(module: &Module, probe: &Json, findings: &mut Vec<AuditFinding>) 
         }
     }
 
-    // 4. Report model GPU presence on control node
+    // 4. Report accelerators present in hardware probe
     let gpus = probe.get("gpus").and_then(|v| v.as_arr()).unwrap_or(&[]);
-    let model_gpus: Vec<String> = gpus
+    let accel_list: Vec<String> = gpus
         .iter()
-        .filter(|g| g.get("role").and_then(|r| r.as_str()) == Some("model"))
-        .map(|g| {
-            let name = g.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
-            let mem = g.get("model_memory_gib").and_then(|m| m.as_f64()).unwrap_or(0.0);
-            format!("{} ({:.1} GiB)", name, mem)
+        .filter_map(|g| {
+            let name = g.get("name").and_then(|n| n.as_str())?;
+            let mem = g
+                .get("vram_gib")
+                .or_else(|| g.get("memory_gib"))
+                .and_then(|m| m.as_f64())
+                .unwrap_or(0.0);
+            Some(format!("{} ({:.1} GiB)", name, mem))
         })
         .collect();
-    if !model_gpus.is_empty() {
+    if !accel_list.is_empty() {
         findings.push(AuditFinding {
             severity: "OK",
             check: "probe-gpu",
-            message: format!("control-node model GPU(s): {}", model_gpus.join(", ")),
+            message: format!("detected accelerator(s): {}", accel_list.join(", ")),
         });
     }
 }
@@ -333,7 +336,9 @@ fn walk_layout_json(
             if !is_vol_registry_mount && forbid_prefixes.iter().any(|p| val.contains(p)) {
                 vol_literals.push(format!("{} = '{}'", path, val));
             }
-            if !is_vol_registry_mount && (is_role_mount(val, "ark") || is_role_mount(val, "cold")) {
+            if !is_vol_registry_mount
+                && (is_role_mount(val, "cold") || is_role_mount(val, "archive") || is_role_mount(val, "backup"))
+            {
                 cold_refs.push(format!("{} = '{}'", path, val));
             }
             let last_key = path.rsplit('.').next().unwrap_or("");

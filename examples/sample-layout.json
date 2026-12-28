@@ -1,0 +1,11 @@
+{
+  "volumes": [
+    { "id": "state-01", "role": "state", "mount": "/srv/state-01" },
+    { "id": "stage-01", "role": "stage", "mount": "/srv/stage-01" },
+    { "id": "cold-01", "role": "cold", "mount": "/archive-vol/cold-01" }
+  ],
+  "components": {
+    "tracker": { "paths": { "state_dir": "state:tracker" } },
+    "engines": { "paths": { "engines_dir": "stage:engines" } }
+  }
+}

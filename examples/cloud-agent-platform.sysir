@@ -1,0 +1,67 @@
+// Example: Cloud VPC + AI agent platform using only the `core` and `ai-agents` profiles.
+// Zero bare-metal/RDMA/NFS assumptions — exercises 10/10 active passes with 0 vacuous!
+module @cloud_agent_platform {
+  profiles = ["core", "ai-agents"],
+  forbid_mount_prefixes = ["/mnt/raw/"],
+  restricted_paths = ["secrets", "state:", "pii"]
+} {
+  cap.airlock @api_gateway {
+    ingress = "https_mtls",
+    egress = "allowlisted_webhooks"
+  }
+
+  cap.region @prod_vpc { egress = none } {
+    %nodes = hw.fleet @k8s_pool { members = [@N1, @N2] }
+
+    // Linear maintenance window: displace unprotected cache -> restore debt -> release hold
+    %cache = tier.placement @hot_index { protected = false } : !tier.placement<unprotected>
+    %hold = ctrl.window_open @failover { nodes = [@N1] } : !lin<!ctrl.hold>
+    %debt = tier.displace(%hold, %cache) : !lin<!tier.restore_debt>
+    tier.restore(%debt)
+    ctrl.window_release(%hold)
+
+    // Tool provider + single-source tool definitions + sampler-level hoisting
+    tool.provider @workspace_rpc { listen = "127.0.0.1:8090" }
+
+    tool.def @read_artifact {
+      provider = @workspace_rpc,
+      access = read_only,
+      error_contract = actionable_hint,
+      accepts_path = true,
+      path_allowlist = ["scratch:jobs/<id>"],
+      blocks_restricted = true,
+      kernel_openat2_no_symlinks = true
+    }
+
+    %toolset = tool.hoist @agent_menu {
+      from = [@workspace_rpc, @read_artifact],
+      filter_at = sampler,
+      refusal_breaker = 3
+    }
+
+    // Cross-family code review + cache-aware router with hard exclusion on thread metadata
+    work.review @pr_review { cross_family = true }
+    ctrl.router @model_router {
+      cache_aware = true,
+      hard_exclude_author_family = true,
+      exclusion_carrier = thread_metadata
+    }
+
+    // Runtime enforcement policy (lowers to eBPF / Landlock / seccomp / K8s RuntimeClass)
+    cap.enforce @vpc_guard {
+      target = @prod_vpc,
+      mode = enforce_freeze,
+      anti_lockout = ["kubelet", "sshd"],
+      rollback = resume_or_kill,
+      forbids = [!eff.fileless_exec, !eff.net_egress]
+    }
+
+    // Untrusted user-facing agent: unconditionally forbidden from shell/root
+    work.agent @support_bot {
+      trust = untrusted,
+      tools = %toolset,
+      caps = [!cap.ticket_read],
+      forbids = [!eff.shell, !eff.root_op]
+    }
+  }
+}

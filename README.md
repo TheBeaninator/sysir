@@ -1,68 +1,107 @@
 # SysIR
 
-A general, mechanism-agnostic, typed SSA intermediate representation, static verifier, and migration-debt tracker (`sysir`) for complex systems and compute infrastructure.
+A typed, multi-dialect SSA intermediate representation, static verifier, and migration-debt tracker (`sysir`) for complex systems and compute infrastructure.
 
 Zero external Rust dependencies (`std`-only) — compiles offline in under a second on any host.
+
+---
+
+## 20-Second Example
+
+Terraform and OPA happily apply flat resource configs that hide cross-layer contradictions. SysIR catches them at compile time — and lets you track known legacy breaks honestly with Lean-style `sorry`:
+
+```mlir
+module @prod_platform { profiles = ["core", "ai-agents"] } {
+  cap.region @prod_vpc { egress = none } {
+    %nodes = hw.fleet @k8s_pool { members = [@N1] }
+    %cache = tier.placement @hot_index { protected = false } : !tier.placement<unprotected>
+
+    // Bug 1 (E009): maintenance hold released while cache displacement debt is unconsumed
+    %hold = ctrl.window_open @failover { nodes = [@N1] } : !lin<!ctrl.hold>
+    %debt = tier.displace(%hold, %cache) : !lin<!tier.restore_debt>
+    ctrl.window_release(%hold)
+
+    // Bug 2 (E010): agent inside egress=none VPC is granted outbound network capability
+    work.agent @support_bot {
+      trust = untrusted,
+      caps = [!eff.net_egress],
+      forbids = [!eff.shell]
+    }
+
+    // Bug 3 (E016): path tool lacks symlink-escape guard — tracked as honest migration debt
+    tool.def @read_artifact {
+      access = read_only, error_contract = actionable_hint,
+      accepts_path = true, path_allowlist = ["scratch:jobs/<id>"],
+      blocks_restricted = true,
+      sorry = { code = "E016", reason = "migrating to openat2", ticket = "SEC-412" }
+    }
+  }
+}
+```
+
+Running `sysir check`:
+```text
+error[E009] (linear-window-debt): ctrl.window_release called while restore debt '%debt' is still unconsumed
+error[E010] (egress-region-seal): work.agent emits or grants !eff.net_egress inside an egress-sealed region
+sorry[E016] (tool-sandbox-path-guard): tool.def @read_artifact ... requires kernel_openat2_no_symlinks = true
+  = help: sorry: migrating to openat2 [fix: SEC-412]
+```
+
+Once fixed, `sysir check --no-sorry` enforces zero remaining debt in CI, and `sysir impact old.sysir new.sysir` traces every transitively affected downstream component plus every `sorry` closed (`Migration debt (sorry): 1 -> 0`).
+
+---
 
 ## Why SysIR? (And Why Not Just Terraform / Nix / OPA?)
 
 Terraform, Nix, and Ansible are **provisioners and package builders** — they describe *what resources to create* and *in what order*. They do not have a type system for **dataflow, linear resource ownership, or cross-layer effects**.
 
-Terraform will happily apply a plan that:
-- mounts a cold archive disk and lets a synchronous control-plane lock `stat()` it,
-- opens an exclusive hardware maintenance window, displaces cached state, and releases the hold without restoring it,
-- mounts NFSv4 over a 100 GbE RoCE rail (silently trunking onto management ethernet),
-- exposes a host-side path-reading tool to a sandboxed agent without `openat2(RESOLVE_NO_SYMLINKS)` containment, or
-- lets a cache-aware router silently defeat cross-family review by routing back onto a warm author model.
+Bolting policy linters (like OPA/Conftest) onto JSON plan output still only inspects flat resource dicts — it gives you:
+- **no SSA def-use taint propagation** (tracking cold/untrusted data through aliases),
+- **no linear resource checking** across nested scopes (`!lin<!ctrl.hold>`, `!lin<!tier.restore_debt>`),
+- **no transitive symbol/fleet blast-radius graph** (`sysir impact`), and
+- **no op-scoped migration debt (`sorry`)** with stale-debt warnings when fixes land.
 
-Bolting policy linters (like OPA/Conftest) onto JSON plan output still only inspects flat resource dictionaries — it gives you no SSA def-use taint propagation, no linear resource tracking across nested scopes, no transitive symbol/fleet blast-radius graph, and no scoped debt tracking (`sorry`) for incremental migrations.
+**SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/Kubernetes/systemd as lowering backends; SysIR is the typed IR that proves cross-layer invariants hold *before* anything deploys, and reconciles against live hardware *after* it ships.
 
-**SysIR sits in front of provisioners, not in place of them.** Think of Terraform/Nix/systemd as lowering backends; SysIR is the typed IR that proves cross-layer invariants hold *before* anything is wired or deployed, and reconciles against live hardware *after* it ships.
-
-Key capabilities:
-- **Pass 0 (`E000`) + 22 structural verification passes (`E001`–`E022`)** with explicit pass-coverage reporting (no silent vacuous passes).
-- **Lean-style op-scoped `sorry` debt tracking:** Describe legacy/imperfect clusters honestly, track open debt per op and invariant code, get `warning[sorry-stale]` when a fix lands, and gate production with `--no-sorry`.
-- **Transitive change-impact analysis (`sysir impact`):** Diff two `.sysir` specs by `(region, op, ordinal)`, trace full transitive downstream consumers (including fleet member edits), report closed/new `sorry` debt, and verify the target spec.
-- **Live hardware & layout reconciliation (`sysir audit`):** Verify the IR first, then reconcile against live JSON hardware probe and storage layout snapshots.
+---
 
 ## Usage
 
 ```bash
-# Parse and run all 22 verification passes
-cargo run -- check examples/cluster-v2-clean.sysir
+# Cloud VPC + AI agent platform (profiles = [core, ai-agents], 10/10 passes exercised)
+cargo run -- check --no-sorry examples/cloud-agent-platform.sysir
 
-# Enforce zero open sorry debt (fails on legacy specs)
-cargo run -- check --no-sorry examples/cluster-v1-legacy.sysir
+# Full bare-metal cluster (all 5 profiles, 23/23 passes exercised)
+cargo run -- check --no-sorry examples/cluster-v2-clean.sysir
 
 # Compare legacy -> target: structural diff, transitive consumers, and sorry closure ledger
 cargo run -- impact examples/cluster-v1-legacy.sysir examples/cluster-v2-clean.sysir
 
-# Reconcile a verified spec against live hardware probe and layout JSON
-cargo run -- audit examples/cluster-v2-clean.sysir --probe probe.json --layout layout.json
+# Reconcile a verified spec against live hardware probe and storage layout JSON
+cargo run -- audit examples/cluster-v2-clean.sysir \
+  --probe examples/sample-probe.json \
+  --layout examples/sample-layout.json
 
-# Canonical SSA pretty-printer
-cargo run -- fmt examples/cluster-v2-clean.sysir
-
-# List all built-in verification passes
+# Canonical SSA pretty-printer and pass catalogue
+cargo run -- fmt examples/cloud-agent-platform.sysir
 cargo run -- passes
 ```
 
-## Dialects
+---
 
-| Dialect | Responsibility |
-|---|---|
-| `hw` | Nodes, fleets (`single_engine` / `multi_slot`), switches, power relays, thermal authorities, dynamic lease pools |
-| `net` | Fabrics, RoCE/PFC/ECN profiles, NFS exports/mounts, RDMA-guarded NIC mutations |
-| `tier` | Storage tiers (`cold`, `state`, `stage`, `cache`, `vram`), legal byte-flow edges, linear displacement/restoration |
-| `cap` | Air-gap regions, airlocks, closed root-op sets, mechanism-agnostic runtime enforcement (`cap.enforce`) |
-| `deploy` | Offline supply, systemd units, NFS-inode-safe publishing, netboot |
-| `ctrl` | Engines, daemons, detectors, evidence-gated quarantine, routers, linear holds, scheduled swap windows |
-| `work` | Boards, runtimes, agents (`role = operator_voice`), self-closing warnings, cross-family reviews, RPC providers |
-| `tool` | Single-source `tool.def` (*describe once, hoist forever*, *errors are instructions*, path-sandbox guards) and `tool.hoist` |
+## Profiles & Dialects
 
-## Verification Passes
+Modules opt into only the verification profiles they need via `profiles = [...]` (`core` is always active; vacuous-pass coverage is reported strictly against active profiles):
 
-See [docs/RFC-0001.md](docs/RFC-0001.md) and `sysir passes` for the full list (`E000` + `E001`–`E022`).
+| Profile | Passes | What It Checks |
+|---|---|---|
+| **`core`** *(always on)* | `E000`, `E009`, `E010`, `E011`, `E014`, `E018`, `E022` | Strict SSA dominance & closed op schema, recursive linear holds/debts, egress-sealed regions, capability isolation, raw mount bans, phantom-node checks, mechanism-agnostic `cap.enforce` with `anti_lockout` + `rollback` |
+| **`storage-net`** | `E001`–`E005`, `E007`, `E019` | Cold-storage taint & sync I/O bans, state-tier bulk isolation & reserved blocks (`-m 0`), removable-disk soft deps, unique NFS `fsid`, NFS-inode-safe publish |
+| **`hpc-rdma`** | `E006`, `E008`, `E015`, `E023` | NFSv3 pinning on RDMA fabrics, active-RDMA NIC-mutation lock, exclusive/shared placement & lease-pool quorum, scheduled swap-window restore contracts |
+| **`ops-resilience`** | `E012`, `E013` | Bounded retry escalation, fresh-probe alert closure, evidence-gated quarantine with planned-announcement checks |
+| **`ai-agents`** | `E016`, `E017`, `E020`, `E021` | `openat2` no-symlinks path-sandbox guards, cross-family review exclusion on thread metadata, single-source `tool.def` / `tool.hoist`, sampler-level filtering, bounded refusal breakers |
+
+See [docs/RFC-0001.md](docs/RFC-0001.md) for the grammar and dialect reference.
 
 ## Testing
 

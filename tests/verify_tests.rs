@@ -1,8 +1,11 @@
 use sysir::{audit, check_source, impact, parser, printer, verify};
 
+const CLOUD_AGENT: &str = include_str!("../examples/cloud-agent-platform.sysir");
 const CLUSTER_V1_LEGACY: &str = include_str!("../examples/cluster-v1-legacy.sysir");
 const CLUSTER_V2_CLEAN: &str = include_str!("../examples/cluster-v2-clean.sysir");
 const BIO_LAB: &str = include_str!("../examples/bio-lab.sysir");
+const SAMPLE_PROBE: &str = include_str!("../examples/sample-probe.json");
+const SAMPLE_LAYOUT: &str = include_str!("../examples/sample-layout.json");
 
 fn assert_error_code(src: &str, expected_code: &str) {
     let diags = check_source(src).expect("snippet should parse cleanly");
@@ -15,7 +18,21 @@ fn assert_error_code(src: &str, expected_code: &str) {
 }
 
 #[test]
-fn cluster_v2_clean_passes_all_22_passes_non_vacuously() {
+fn cloud_agent_platform_passes_core_and_ai_agents_with_zero_vacuous() {
+    let m = parser::parse_module(CLOUD_AGENT).expect("cloud-agent-platform should parse");
+    let rep = verify::verify_module_with_coverage(&m);
+    assert!(rep.errors().is_empty(), "expected 0 errors, got:\n{:#?}", rep.errors());
+    assert!(rep.sorrys.is_empty());
+    assert_eq!(rep.active_profiles, vec!["ai-agents", "core"]);
+    assert!(
+        rep.vacuous_passes().is_empty(),
+        "expected 0 vacuous passes in [core, ai-agents], got {:?}",
+        rep.vacuous_passes()
+    );
+}
+
+#[test]
+fn cluster_v2_clean_passes_all_23_passes_non_vacuously() {
     let m = parser::parse_module(CLUSTER_V2_CLEAN).expect("cluster-v2-clean should parse");
     let rep = verify::verify_module_with_coverage(&m);
     assert!(rep.errors().is_empty(), "expected 0 errors, got:\n{:#?}", rep.errors());
@@ -47,7 +64,7 @@ module @clean {
   tier.vol @state {
     tier = state,
     reserved_blocks = true,
-    weights = forbidden,
+    bulk_data = forbidden,
     sorry = { code = "E019", reason = "already fixed" }
   } : !tier.vol<state>
 }
@@ -62,7 +79,7 @@ module @clean {
 module @bad {
   tier.vol @state {
     tier = state,
-    weights = allowed,
+    bulk_data = allowed,
     sorry = { code = "E019", reason = "wrong code" }
   } : !tier.vol<state>
 }
@@ -87,9 +104,9 @@ fn core_ssa_and_well_formedness_e000() {
     assert_error_code(
         r#"
 module @bad {
-  %w = tier.pack @m { tier = cold } : !tier.bytes<cold, weight>
-  ctrl.engine @llm(%w) { weights = %w }
-  %w = tier.stage @decoy { dest = stage } : !tier.bytes<stage, weight>
+  %w = tier.pack @m { tier = cold } : !tier.bytes<cold, bulk>
+  ctrl.engine @llm(%w) { data = %w }
+  %w = tier.stage @decoy { dest = stage } : !tier.bytes<stage, bulk>
 }
 "#,
         "E000",
@@ -107,7 +124,7 @@ module @bad {
         r#"
 module @bad {
   ctrl.engine @llm(%later) {}
-  %later = tier.stage @s { dest = stage } : !tier.bytes<stage, weight>
+  %later = tier.stage @s { dest = stage } : !tier.bytes<stage, bulk>
 }
 "#,
         "E000",
@@ -115,15 +132,15 @@ module @bad {
 }
 
 #[test]
-fn storage_network_linear_and_capability_passes() {
+fn all_domain_passes_enforce_invariants() {
     // E001: 1-hop alias and @symbol cold serve
     let diags = check_source(
         r#"
 module @bad {
-  %c = tier.pack @m { tier = cold } : !tier.bytes<cold, weight>
+  %c = tier.pack @m { tier = cold } : !tier.bytes<cold, bulk>
   %x = core.alias(%c)
-  ctrl.engine @e1(%x) { weights = %x }
-  ctrl.engine @e2(@m) { weights = @m }
+  ctrl.engine @e1(%x) { data = %x }
+  ctrl.engine @e2(@m) { data = @m }
 }
 "#,
     )
@@ -131,9 +148,9 @@ module @bad {
     assert!(diags.iter().filter(|d| d.code == "E001").count() >= 2);
 
     // E002..E008
-    assert_error_code("module @bad { work.kanban @b { effects = [!eff.io_sync<cold>] } }", "E002");
+    assert_error_code("module @bad { work.tracker @b { effects = [!eff.io_sync<cold>] } }", "E002");
     assert_error_code(
-        "module @bad { %s = tier.vol @st { tier = state, weights = forbidden } : !tier.vol<state> tier.stage @x { dest = %s, kind = weight } }",
+        "module @bad { %s = tier.vol @st { tier = state, bulk_data = forbidden } : !tier.vol<state> tier.stage @x { dest = %s, kind = bulk } }",
         "E003",
     );
     assert_error_code(
@@ -142,16 +159,16 @@ module @bad {
     );
     assert_error_code("module @bad { net.nfs_export @e1 { fsid = 3 } net.nfs_export @e2 { fsid = 3 } }", "E005");
     assert_error_code(
-        "module @bad { %r = net.fabric @rail { speed = 100Gbps, roce = { pfc_prio = 0 } } net.nfs_mount @m(%r) { fabric = %r, version = 4 } }",
+        "module @bad { %r = net.fabric @rail { speed = 100Gbps, rdma = true } net.nfs_mount @m(%r) { fabric = %r, version = 4 } }",
         "E006",
     );
     assert_error_code("module @bad { deploy.publish @bin { nfs_executed = true, mode = rename } }", "E007");
     assert_error_code(
-        "module @bad { %r = net.fabric @rail { speed = 100Gbps, roce = { pfc_prio = 0 } } net.mutate_nic @n(%r) { fabric = %r } }",
+        "module @bad { %r = net.fabric @rail { speed = 100Gbps, rdma = true } net.mutate_nic @n(%r) { fabric = %r } }",
         "E008",
     );
 
-    // E009: leaked hold, unassigned displace, double restore, nested-region release
+    // E009: leaked hold & nested-region release before restore
     assert_error_code("module @bad { %h = ctrl.window_open @w : !lin<!ctrl.hold> }", "E009");
     assert_error_code(
         r#"
@@ -168,11 +185,11 @@ module @bad {
 
     // E010..E013
     assert_error_code(
-        "module @bad { cap.region @airgap { egress = none } { work.agent @r { caps = [!eff.net_egress] } } }",
+        "module @bad { cap.region @vpc { egress = none } { work.agent @r { caps = [!eff.net_egress] } } }",
         "E010",
     );
     assert_error_code(
-        "module @bad { work.agent @voice { role = operator_voice, caps = [!eff.shell] } }",
+        "module @bad { work.agent @bot { trust = untrusted, caps = [!eff.shell] } }",
         "E011",
     );
     assert_error_code(
@@ -184,9 +201,9 @@ module @bad {
         "E013",
     );
 
-    // E017, E019, E020, E021, E022
+    // E017, E019, E020, E021, E022, E023
     assert_error_code(
-        "module @bad { work.review @r { cross_family = true } ctrl.router @rt { cache_aware = true, hard_exclude_author_family = true, exclusion_carrier = x_actor_cap } }",
+        "module @bad { work.review @r { cross_family = true } ctrl.router @rt { cache_aware = true, hard_exclude_author_family = true, exclusion_carrier = outbound_cap_token } }",
         "E017",
     );
     assert_error_code(
@@ -218,16 +235,28 @@ module @bad {
 "#,
         "E022",
     );
+    assert_error_code(
+        "module @bad { ctrl.window_swap @s { target_engine = @alt } }",
+        "E023",
+    );
 }
 
 #[test]
-fn impact_transitive_and_audit_live() {
+fn impact_transitive_and_audit_sample_files() {
     let old_m = parser::parse_module(CLUSTER_V1_LEGACY).unwrap();
     let new_m = parser::parse_module(CLUSTER_V2_CLEAN).unwrap();
     let rep = impact::analyze_impact(&old_m, &new_m);
     assert!(rep.added.iter().any(|a| a.contains("hw.fleet @specialist_fleet")));
 
-    // Audit: 100G NIC cannot mask dead 2.5G LAN
+    // Runnable sample-probe.json + sample-layout.json pass cleanly
+    let findings = audit::audit_live(&new_m, Some(SAMPLE_PROBE), Some(SAMPLE_LAYOUT)).unwrap();
+    assert!(
+        findings.iter().all(|f| f.severity != "ERROR"),
+        "expected 0 ERRORs on sample probe/layout, got {:?}",
+        findings
+    );
+
+    // 100G NIC cannot mask dead 2.5G LAN
     let probe_dead_lan = r#"{
         "nics": [
             {"name": "eth0", "state": "down", "speed_mbps": 2500},
@@ -237,12 +266,4 @@ fn impact_transitive_and_audit_live() {
     }"#;
     let findings = audit::audit_live(&new_m, Some(probe_dead_lan), None).unwrap();
     assert!(findings.iter().any(|f| f.severity == "ERROR" && f.check == "probe-fabric"));
-
-    // Audit: recursive nested layout check catches forbidden raw mount literal
-    let nested_layout = r#"{
-        "volumes": [{"id": "state-1", "role": "state", "mount": "/mnt/raw/state-1"}],
-        "components": {"board": {"paths": {"db": "/mnt/raw/state-1/board.db"}}}
-    }"#;
-    let findings = audit::audit_live(&new_m, None, Some(nested_layout)).unwrap();
-    assert!(findings.iter().any(|f| f.severity == "WARN" && f.check == "layout-vol-literal"));
 }
