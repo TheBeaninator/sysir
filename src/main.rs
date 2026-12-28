@@ -1,8 +1,10 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 
-use sysir::{audit, impact, parser, printer, verify};
+use sysir::{audit, impact, lift, parser, printer, verify};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -33,11 +35,20 @@ fn main() -> ExitCode {
                 eprintln!("error: usage: sysir check [--no-sorry] <file.sysir>");
                 return ExitCode::from(2);
             };
-            let src = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: failed to read '{}': {}", path, e);
+            let src = if path == "-" {
+                let mut buf = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read stdin: {}", e);
                     return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {}", path, e);
+                        return ExitCode::from(2);
+                    }
                 }
             };
             let module = match parser::parse_module(&src) {
@@ -291,16 +302,41 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        "lift" => {
+            let Some(dir) = args.get(1) else {
+                eprintln!("error: usage: sysir lift <repo_dir>");
+                return ExitCode::from(2);
+            };
+            match lift::lift_directory(Path::new(dir)) {
+                Ok(m) => {
+                    print!("{}", printer::print_module(&m));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: lift failed: {}", e);
+                    ExitCode::from(2)
+                }
+            }
+        }
         "fmt" => {
             let Some(path) = args.get(1) else {
                 eprintln!("error: missing <file> argument");
                 return ExitCode::from(2);
             };
-            let src = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: failed to read '{}': {}", path, e);
+            let src = if path == "-" {
+                let mut buf = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read stdin: {}", e);
                     return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {}", path, e);
+                        return ExitCode::from(2);
+                    }
                 }
             };
             match parser::parse_module(&src) {
@@ -319,11 +355,20 @@ fn main() -> ExitCode {
                 eprintln!("error: missing <file> argument");
                 return ExitCode::from(2);
             };
-            let src = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: failed to read '{}': {}", path, e);
+            let src = if path == "-" {
+                let mut buf = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read stdin: {}", e);
                     return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {}", path, e);
+                        return ExitCode::from(2);
+                    }
                 }
             };
             match parser::parse_module(&src) {
@@ -349,7 +394,8 @@ fn print_usage() {
     println!(
         "sysir — standalone parser, formatter, verifier, impact analyzer, and live auditor for SysIR\n\n\
          USAGE:\n  \
-           sysir check [--no-sorry] <file.sysir>                     Parse and run all 22 verification passes\n  \
+           sysir check [--no-sorry] <file.sysir | ->                 Parse and run active verification passes\n  \
+           sysir lift <repo_dir>                                     Extract canonical .sysir from systemd, NFS, YAML, and Rust files\n  \
            sysir audit <file.sysir> --probe <p.json> --layout <l.json>  Reconcile spec against live probe/layout\n  \
            sysir impact <old.sysir> <new.sysir>                      Show change impact, consumers, sorry delta, and verify\n  \
            sysir fmt <file.sysir>                                    Print canonical SSA SysIR\n  \

@@ -1,0 +1,10 @@
+[Unit]
+Description=NFS Server
+# BUG (E004): hard Requires= on a removable cold volume stalls boot when unplugged
+Requires=archive.mount
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/exportfs -r
+RemainAfterExit=yes

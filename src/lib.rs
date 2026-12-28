@@ -3,6 +3,7 @@ pub mod audit;
 pub mod impact;
 pub mod json;
 pub mod lexer;
+pub mod lift;
 pub mod parser;
 pub mod printer;
 pub mod span;

@@ -1,0 +1,11 @@
+[Unit]
+Description=Removable cold archive volume
+
+[Mount]
+What=/dev/disk/by-label/ARCHIVE_COLD_01
+Where=/archive-vol/cold-01
+Type=ext4
+Options=nofail,ro
+
+[Install]
+WantedBy=multi-user.target

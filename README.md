@@ -68,6 +68,9 @@ Bolting policy linters (like OPA/Conftest) onto JSON plan output still only insp
 ## Usage
 
 ```bash
+# Zero-wiring start: lift an existing repo (systemd, NFS exports, YAML, Rust) into SysIR and verify it
+cargo run -- lift examples/sample-repo | cargo run -- check -
+
 # Cloud VPC + AI agent platform (profiles = [core, ai-agents], 10/10 passes exercised)
 cargo run -- check --no-sorry examples/cloud-agent-platform.sysir
 

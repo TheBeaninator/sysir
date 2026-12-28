@@ -1,4 +1,5 @@
-use sysir::{audit, check_source, impact, parser, printer, verify};
+use std::path::Path;
+use sysir::{audit, check_source, impact, lift, parser, printer, verify};
 
 const CLOUD_AGENT: &str = include_str!("../examples/cloud-agent-platform.sysir");
 const CLUSTER_V1_LEGACY: &str = include_str!("../examples/cluster-v1-legacy.sysir");
@@ -266,4 +267,24 @@ fn impact_transitive_and_audit_sample_files() {
     }"#;
     let findings = audit::audit_live(&new_m, Some(probe_dead_lan), None).unwrap();
     assert!(findings.iter().any(|f| f.severity == "ERROR" && f.check == "probe-fabric"));
+}
+
+#[test]
+fn lift_sample_repo_catches_cross_layer_bugs() {
+    let lifted = lift::lift_directory(Path::new("examples/sample-repo"))
+        .expect("lift_directory should succeed on examples/sample-repo");
+    let printed = printer::print_module(&lifted);
+    let reparsed = parser::parse_module(&printed)
+        .expect("lifted canonical .sysir should re-parse cleanly");
+    let diags = verify::verify_module(&reparsed);
+    let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+    for expected in ["E004", "E005", "E011", "E016"] {
+        assert!(
+            codes.contains(&expected),
+            "expected lifted sample-repo to trigger {}, got codes {:?}\nprinted:\n{}",
+            expected,
+            codes,
+            printed
+        );
+    }
 }

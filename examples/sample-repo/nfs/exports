@@ -1,0 +1,3 @@
+# BUG (E005): duplicate fsid=3 across two distinct NFS exports causes cross-mount filehandle collisions
+/srv/stage/models  10.10.0.0/24(ro,sync,no_subtree_check,fsid=3)
+/srv/stage/scratch 10.10.0.0/24(rw,sync,no_subtree_check,fsid=3)

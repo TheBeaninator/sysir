@@ -1,9 +1,36 @@
-# Tutorial: Design First, Implement Once, Catch Drift in CI
+# Tutorial: Lift Existing Repos, Design First, Catch Drift in CI
 
-This walkthrough shows the full **SysIR** lifecycle on a realistic cloud VPC + AI-agent platform:
-1. **Design the system first** in `.sysir` and prove the topology before writing service code.
-2. **Bind the implementation to the IR** (via a Rust `build.rs` emitter + runtime checks) so code cannot silently diverge from the spec.
-3. **Catch breaking changes in CI** — both hard invariant breaks (`sysir check --no-sorry`) and transitive blast radius (`sysir impact`), plus controlled migration debt (`sorry`).
+You can adopt **SysIR** in two directions:
+- **Bottom-up (zero app wiring):** Run `sysir lift <repo_dir> | sysir check -` on an existing repository to automatically extract a (potentially broken) `.sysir` model from systemd units, NFS `exports`, K8s/Compose YAML, and Rust source — and surface cross-layer bugs immediately.
+- **Top-down (design first):** Author `system.sysir` up front, optionally lower types into your app via `build.rs`, and gate PRs in CI with `sysir check --no-sorry` and `sysir impact`.
+
+---
+
+## Step 0 — Zero-Wiring Start: Lift an Existing Repo (`sysir lift`)
+
+You do **not** have to wire SysIR into your application to get protection. Point `sysir lift` at any repository directory and pipe it straight into `sysir check -`:
+
+```bash
+cargo run -- lift examples/sample-repo | cargo run -- check -
+```
+
+`examples/sample-repo/` is an ordinary repo with no SysIR dependency — just systemd units (`archive.mount`, `nfs-server.service`), `nfs/exports`, and two Rust files (`file_tool.rs`, `support_agent.rs`). `sysir lift` extracts a canonical `.sysir` module from those files, and `sysir check -` immediately flags all four cross-layer bugs:
+
+```text
+error[E004] (removable-dep-soft): deploy.unit @nfs_server has hard 'requires' on removable volume '%archive'
+error[E005] (nfs-fsid-unique): duplicate NFS export fsid '3' on net.nfs_export @nfs_export_2
+error[E011] (untrusted-agent-isolation): untrusted work.agent @support_agent grants or emits forbidden !eff.shell / !eff.root_op
+error[E016] (tool-sandbox-path-guard): tool.def @read_artifact accepts caller path without kernel_openat2_no_symlinks = true
+```
+
+In CI, you can lift on every PR with zero application changes:
+
+```bash
+sysir lift . > /tmp/pr.sysir
+sysir check /tmp/pr.sysir
+# Optional: diff lifted code against your intended architecture
+sysir impact system.sysir /tmp/pr.sysir
+```
 
 ---
 
@@ -97,9 +124,9 @@ sysir check --no-sorry system.sysir
 
 ---
 
-## Step 2 — Bind the Implementation to the IR
+## Step 2 — Bind the Implementation to the IR (Optional Top-Down)
 
-SysIR does not parse your Rust/Go/Python source code directly. Instead, you close the gap between the IR and the implementation in two complementary ways:
+In addition to bottom-up extraction via `sysir lift`, you can close the gap top-down from `.sysir` to your implementation in two complementary ways:
 
 ### A. Compile-Time Lowering (Generate Code from the Verified AST)
 Add `sysir` as a `build-dependency` in your service crate and generate your closed capability enum directly in `build.rs`. Because `build.rs` runs `sysir::verify::verify_module` first, **the Rust binary refuses to compile if `system.sysir` violates any invariant**:
