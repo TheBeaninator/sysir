@@ -101,7 +101,7 @@ Modules opt into only the verification profiles they need via `profiles = [...]`
 | **`ops-resilience`** | `E012`, `E013` | Bounded retry escalation, fresh-probe alert closure, evidence-gated quarantine with planned-announcement checks |
 | **`ai-agents`** | `E016`, `E017`, `E020`, `E021` | `openat2` no-symlinks path-sandbox guards, cross-family review exclusion on thread metadata, single-source `tool.def` / `tool.hoist`, sampler-level filtering, bounded refusal breakers |
 
-See [docs/RFC-0001.md](docs/RFC-0001.md) for the grammar and dialect reference.
+See [docs/TUTORIAL.md](docs/TUTORIAL.md) for a step-by-step walkthrough (design first → `build.rs` lowering → catching breaking changes in GitHub Actions CI), and [docs/RFC-0001.md](docs/RFC-0001.md) for the grammar and dialect reference.
 
 ## Testing
 
