@@ -119,7 +119,7 @@ pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<
         }
     }
 
-    // Pass 6: JVM source (*.java, *.scala, *.clj, *.cljc) -> deploy.unit with observed !eff.shell / !eff.fileless_exec
+    // Pass 6: JVM source (*.java, *.scala, *.clj, *.cljc) -> deploy.unit (endpoints + observed !eff.shell / !eff.fileless_exec)
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(ext, "java" | "scala" | "clj" | "cljc") {
@@ -133,6 +133,20 @@ pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<
             }
             if let Ok(content) = fs::read_to_string(path) {
                 lift_jvm_source(path, ext, &content, &mut ops, &mut used_syms);
+            }
+        }
+    }
+
+    // Pass 7: App skeleton manifests (pom.xml, Dockerfile)
+    for path in &files {
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname == "pom.xml" {
+            if let Ok(content) = fs::read_to_string(path) {
+                lift_maven_pom(&content, &mut ops, &mut used_syms);
+            }
+        } else if fname == "Dockerfile" || fname.starts_with("Dockerfile.") {
+            if let Ok(content) = fs::read_to_string(path) {
+                lift_dockerfile(path, &content, &mut ops, &mut used_syms);
             }
         }
     }
@@ -1193,10 +1207,15 @@ fn lift_jvm_source(
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("jvm");
     let mut effects: Vec<AttrValue> = Vec::new();
 
+    let mut is_endpoint = false;
     match ext {
         "java" | "scala" => {
             let code_no_comments = strip_rust_lexical(content, false);
             let code_no_strings = strip_rust_lexical(content, true);
+
+            is_endpoint = code_no_strings.contains("@RestController")
+                || code_no_strings.contains("@Controller")
+                || code_no_strings.contains("@WebServlet");
 
             let has_shell = code_no_strings.contains("Runtime.getRuntime().exec(")
                 || code_no_strings.contains("getRuntime().exec(")
@@ -1254,24 +1273,137 @@ fn lift_jvm_source(
         _ => {}
     }
 
-    if !effects.is_empty() {
+    if !effects.is_empty() || is_endpoint {
         let sym = unique_sym(used_syms, &format!("{}_{}", ext, stem));
+        let mut attrs = Vec::new();
+        if is_endpoint {
+            attrs.push(attr_str("role", "http_endpoint"));
+        }
+        if !effects.is_empty() {
+            attrs.push(Attr {
+                key: "effects".into(),
+                value: AttrValue::List(effects),
+                span: Span::default(),
+            });
+        }
         ops.push(Op {
             results: vec![],
             dialect: "deploy".into(),
             name: "unit".into(),
             symbol: Some(sym),
             operands: vec![],
-            attrs: vec![Attr {
-                key: "effects".into(),
-                value: AttrValue::List(effects),
-                span: Span::default(),
-            }],
+            attrs,
             type_sig: None,
             region: vec![],
             span: Span::default(),
         });
     }
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let val = xml[start..end].trim();
+    if val.is_empty() || val.contains('$') {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn lift_maven_pom(content: &str, ops: &mut Vec<Op>, used_syms: &mut BTreeSet<String>) {
+    // Strip <parent>...</parent> so we get the project's own artifactId
+    let without_parent = if let (Some(ps), Some(pe)) = (content.find("<parent>"), content.find("</parent>")) {
+        format!("{}{}", &content[..ps], &content[pe + 9..])
+    } else {
+        content.to_string()
+    };
+    let artifact = extract_xml_tag(&without_parent, "artifactId").unwrap_or("maven_app");
+    let java_ver = extract_xml_tag(content, "java.version")
+        .or_else(|| extract_xml_tag(content, "maven.compiler.release"))
+        .or_else(|| extract_xml_tag(content, "maven.compiler.source"));
+
+    let has_legacy_javax = content.contains("<groupId>javax.servlet</groupId>")
+        || content.contains("<groupId>javax.persistence</groupId>")
+        || content.contains("<artifactId>javax.servlet-api</artifactId>");
+
+    let mut attrs = Vec::new();
+    if let Some(v) = java_ver {
+        attrs.push(attr_str("runtime_version", &format!("java-{}", v)));
+    }
+    if has_legacy_javax {
+        attrs.push(attr_str("legacy_namespace", "javax"));
+    }
+
+    let sym = unique_sym(used_syms, &format!("maven_{}", artifact));
+    ops.push(Op {
+        results: vec![],
+        dialect: "work".into(),
+        name: "runtime".into(),
+        symbol: Some(sym),
+        operands: vec![],
+        attrs,
+        type_sig: None,
+        region: vec![],
+        span: Span::default(),
+    });
+}
+
+fn lift_dockerfile(path: &Path, content: &str, ops: &mut Vec<Op>, used_syms: &mut BTreeSet<String>) {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("dockerfile");
+    let mut base_image: Option<String> = None;
+    let mut final_user: Option<String> = None;
+
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let kw = parts.next().unwrap_or("").to_ascii_uppercase();
+        if kw == "FROM" {
+            for tok in parts {
+                if !tok.starts_with("--") {
+                    base_image = Some(tok.to_string());
+                    break;
+                }
+            }
+        } else if kw == "USER" {
+            if let Some(u) = parts.next() {
+                final_user = Some(u.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let Some(img) = base_image else {
+        return;
+    };
+    let mut attrs = vec![attr_str("base_image", &img)];
+    if matches!(final_user.as_deref(), Some("root") | Some("0") | Some("0:0")) {
+        attrs.push(Attr {
+            key: "effects".into(),
+            value: AttrValue::List(vec![AttrValue::Type(TypeExpr::Named {
+                dialect: "eff".into(),
+                name: "root_op".into(),
+                args: vec![],
+            })]),
+            span: Span::default(),
+        });
+    }
+    let sym = unique_sym(used_syms, fname);
+    ops.push(Op {
+        results: vec![],
+        dialect: "deploy".into(),
+        name: "unit".into(),
+        symbol: Some(sym),
+        operands: vec![],
+        attrs,
+        type_sig: None,
+        region: vec![],
+        span: Span::default(),
+    });
 }
 
 fn sanitize_ident(raw: &str) -> String {

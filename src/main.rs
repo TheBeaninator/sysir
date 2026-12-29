@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
-use sysir::{audit, graph, impact, lift, parser, printer, report, verify};
+use sysir::{audit, graph, impact, lift, parser, printer, report, sync, verify};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -585,6 +585,68 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        "sync" => {
+            let mut excludes: Vec<String> = Vec::new();
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--exclude" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --exclude requires a path argument");
+                        return ExitCode::from(2);
+                    };
+                    excludes.push(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--exclude=") {
+                    excludes.push(val.to_string());
+                    i += 1;
+                } else if a.starts_with('-') {
+                    eprintln!("error: unknown sync flag '{}'", a);
+                    return ExitCode::from(2);
+                } else {
+                    positional.push(a);
+                    i += 1;
+                }
+            }
+            if positional.len() != 2 {
+                eprintln!("error: usage: sysir sync [--exclude <path>]... <baseline.sysir> <repo_dir>");
+                return ExitCode::from(2);
+            }
+            let (base_path, repo_dir) = (positional[0], positional[1]);
+            let base_src = match fs::read_to_string(base_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read baseline '{}': {}", base_path, e);
+                    return ExitCode::from(2);
+                }
+            };
+            let base_mod = match parser::parse_module(&base_src) {
+                Ok(m) => m,
+                Err(d) => {
+                    eprint!("{}", d.render(base_path, &base_src));
+                    return ExitCode::from(1);
+                }
+            };
+            match sync::sync_baseline_with_repo(&base_mod, Path::new(repo_dir), &excludes) {
+                Ok(rep) => {
+                    eprintln!(
+                        "sync: preserved {} sorry(s), closed {} removed op sorry(s)",
+                        rep.preserved.len(),
+                        rep.closed.len()
+                    );
+                    for (label, code) in &rep.closed {
+                        eprintln!("  [CLOSED] sorry[{}] on {}", code, label);
+                    }
+                    print!("{}", printer::print_module(&rep.merged));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: sync failed: {}", e);
+                    ExitCode::from(2)
+                }
+            }
+        }
         "lift" => {
             let mut dir_opt: Option<&str> = None;
             let mut excludes: Vec<String> = Vec::new();
@@ -771,6 +833,7 @@ fn print_usage() {
          USAGE:\n  \
            sysir check [--no-sorry] [--format=text|json|sarif] [--rules <r.sysir>] <file|->  Verify IR\n  \
            sysir baseline [--rules <r.sysir>] [--reason <text>] [--ticket <id>] <file|->     Stamp sorry debt on broken legacy IR\n  \
+           sysir sync [--exclude <path>]... <baseline.sysir> <repo_dir>                     Re-lift repo while preserving baseline sorry tickets\n  \
            sysir lift [--exclude <path>]... <repo_dir>                                      Lift systemd/NFS/TF/Compose/K8s/Rust/JVM to .sysir\n  \
            sysir graph [--format=mermaid|dot] <file.sysir | ->                              Export topology & SSA dependency graph\n  \
            sysir audit <file.sysir> --probe <p.json> --layout <l.json>                      Reconcile spec against live probe/layout\n  \

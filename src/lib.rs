@@ -9,6 +9,7 @@ pub mod parser;
 pub mod printer;
 pub mod report;
 pub mod span;
+pub mod sync;
 pub mod verify;
 
 use crate::span::Diagnostic;

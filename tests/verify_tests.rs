@@ -1,5 +1,5 @@
 use std::path::Path;
-use sysir::{audit, check_source, graph, impact, json, lift, parser, printer, report, verify};
+use sysir::{audit, check_source, graph, impact, json, lift, parser, printer, report, sync, verify};
 
 const CLOUD_AGENT: &str = include_str!("../examples/cloud-agent-platform.sysir");
 const CLUSTER_V1_LEGACY: &str = include_str!("../examples/cluster-v1-legacy.sysir");
@@ -617,7 +617,52 @@ fn baseline_ratchet_and_jvm_lifters() {
     assert!(stamped >= 4);
     let baselined_src = printer::print_module(&parsed);
     let baselined_mod = parser::parse_module(&baselined_src).unwrap();
-    let base_rep = verify::verify_module_with_rules(&baselined_mod, &[jvm_rules]);
+    let base_rep = verify::verify_module_with_rules(&baselined_mod, &[jvm_rules.clone()]);
     assert!(base_rep.errors().is_empty(), "baselined IR must pass with 0 errors: {:#?}", base_rep.errors());
     assert_eq!(base_rep.sorrys.len(), stamped);
+
+    // 3. App-skeleton lifters (pom.xml, Dockerfile, @RestController) + `sysir sync` preserving tickets
+    let tmp2 = std::env::temp_dir().join(format!("sysir_sync_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp2);
+    std::fs::create_dir_all(tmp2.join("src/main")).unwrap();
+    std::fs::write(
+        tmp2.join("pom.xml"),
+        "<project><artifactId>billing</artifactId><properties><java.version>21</java.version></properties></project>",
+    )
+    .unwrap();
+    std::fs::write(tmp2.join("Dockerfile"), "FROM eclipse-temurin:21-jre\nUSER app\n").unwrap();
+    std::fs::write(
+        tmp2.join("src/main/OrderController.java"),
+        "@RestController class OrderController { void f(ObjectInputStream in) throws Exception { in.readObject(); } }",
+    )
+    .unwrap();
+
+    let lifted1 = lift::lift_directory(&tmp2).unwrap();
+    let lifted1_src = printer::print_module(&lifted1);
+    assert!(lifted1_src.contains("work.runtime @maven_billing { runtime_version = \"java-21\" }"));
+    assert!(lifted1_src.contains("deploy.unit @dockerfile { base_image = \"eclipse-temurin:21-jre\" }"));
+    assert!(lifted1_src.contains("role = \"http_endpoint\""));
+
+    let mut base_mod = parser::parse_module(&lifted1_src).unwrap();
+    assert_eq!(verify::stamp_baseline(&mut base_mod, &[jvm_rules.clone()], "old endpoint", Some("BILL-42")), 1);
+
+    // Fix OrderController (remove readObject) — endpoint STAYS in lifted IR, and `sync` preserves BILL-42 so `check` emits sorry-stale!
+    std::fs::write(
+        tmp2.join("src/main/OrderController.java"),
+        "@RestController class OrderController { String ok() { return \"ok\"; } }",
+    )
+    .unwrap();
+    let synced = sync::sync_baseline_with_repo(&base_mod, &tmp2, &[]).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp2);
+    assert_eq!(synced.preserved.len(), 1);
+    let synced_src = printer::print_module(&synced.merged);
+    assert!(synced_src.contains("ticket = \"BILL-42\""), "sync must preserve human ticket:\n{}", synced_src);
+    let synced_mod = parser::parse_module(&synced_src).unwrap();
+    let synced_rep = verify::verify_module_with_rules(&synced_mod, &[jvm_rules]);
+    assert!(synced_rep.errors().is_empty());
+    assert!(
+        synced_rep.diags.iter().any(|d| d.pass == "sorry-stale" && d.code == "JVM002"),
+        "expected sorry-stale on fixed endpoint, got: {:#?}",
+        synced_rep.diags
+    );
 }

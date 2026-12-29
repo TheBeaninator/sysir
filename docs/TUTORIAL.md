@@ -269,8 +269,10 @@ sysir lift /path/to/legacy-app \
   | sysir baseline --rules examples/jvm-legacy-rules.sysir --reason "legacy baseline" - \
   > legacy.sysir
 
-# Day 2..N (CI): forbid unmarked errors AND forbid adding any new sorry debt
-sysir check --rules examples/jvm-legacy-rules.sysir legacy.sysir
+# Day 2..N (CI): re-lift the live repo while preserving human sorry tickets from legacy.sysir
+# Any NEW unmarked break fails immediately; fixed ops emit `warning[sorry-stale]`
+sysir sync legacy.sysir /path/to/legacy-app \
+  | sysir check --rules examples/jvm-legacy-rules.sysir -
 sysir impact --no-new-debt --rules examples/jvm-legacy-rules.sysir origin-legacy.sysir legacy.sysir
 
 # Cutover: once all sorrys are burned down to 0, lock the gate

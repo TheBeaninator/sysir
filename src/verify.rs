@@ -258,7 +258,10 @@ fn is_known_attr(dialect: &str, name: &str, key: &str) -> bool {
         ("cap", "closed_set") => matches!(key, "ops"),
         ("cap", "enforce") => matches!(key, "target" | "mode" | "anti_lockout" | "rollback" | "forbids"),
         ("deploy", "factory") => matches!(key, "path" | "source" | "offline"),
-        ("deploy", "unit") => matches!(key, "requires" | "wants" | "mounts" | "after"),
+        ("deploy", "unit") => matches!(
+            key,
+            "requires" | "wants" | "mounts" | "after" | "base_image" | "role"
+        ),
         ("deploy", "publish") => matches!(key, "mode" | "nfs_executed" | "dest"),
         ("deploy", "netboot") => matches!(key, "fabric" | "image"),
         ("ctrl", "engine") => matches!(
@@ -279,7 +282,7 @@ fn is_known_attr(dialect: &str, name: &str, key: &str) -> bool {
             "nodes" | "target_engine" | "restore_engine" | "park_wake_via"
         ),
         ("work", "tracker") => matches!(key, "db" | "path"),
-        ("work", "runtime") => matches!(key, "tools" | "nodes"),
+        ("work", "runtime") => matches!(key, "tools" | "nodes" | "runtime_version" | "legacy_namespace"),
         ("work", "agent") => matches!(key, "trust" | "tools" | "forbids"),
         ("work", "warning") => matches!(key, "close_on" | "lookup"),
         ("work", "review") => matches!(key, "cross_family" | "groundedness_check"),

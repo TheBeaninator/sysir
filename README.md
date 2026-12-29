@@ -73,8 +73,9 @@ SysIR separates its **general compiler core** (`core` profile + SSA/linear/effec
 # Experimental heuristic bootstrapper: lift systemd, NFS exports, Terraform HCL, Compose, K8s hostPath, Rust, and JVM (Java/Scala/Clojure)
 cargo run -- lift examples/sample-repo | cargo run -- check --rules examples/org-rules.sysir -
 
-# Legacy app upgrade ratchet: stamp Day-1 sorry baseline, then forbid new debt on PRs
+# Legacy app upgrade ratchet: stamp Day-1 sorry baseline, then sync live repo preserving sorry tickets
 cargo run -- lift examples/sample-repo | cargo run -- baseline --rules examples/org-rules.sysir - > /tmp/legacy.sysir
+cargo run -- sync /tmp/legacy.sysir examples/sample-repo | cargo run -- check --rules examples/org-rules.sysir -
 cargo run -- impact --no-new-debt examples/cluster-v1-legacy.sysir examples/cluster-v2-clean.sysir
 
 # Self-hosting check on SysIR itself (and `.sysirignore`-aware self-lift)
