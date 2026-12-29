@@ -1,0 +1,19 @@
+name: SysIR Public Corpus
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 06:00 UTC smoke test against public GitHub repos
+    - cron: '0 6 * * 1'
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release sysir
+        run: cargo build --release
+
+      - name: Run public GitHub corpus suite
+        run: bash ./scripts/run-corpus.sh

@@ -120,8 +120,14 @@ Modules opt into only the verification profiles they need via `profiles = [...]`
 
 See [docs/TUTORIAL.md](docs/TUTORIAL.md) for a step-by-step walkthrough (design first → `build.rs` lowering → catching breaking changes in GitHub Actions CI), and [docs/RFC-0001.md](docs/RFC-0001.md) for the grammar and dialect reference.
 
-## Testing
+## Testing & Public Corpus
 
 ```bash
+# Offline unit + integration tests (12 tests, zero external crates)
 cargo test
+
+# Live smoke test against 7 real public GitHub repos (Rust, systemd, Terraform, Compose, K8s)
+./scripts/run-corpus.sh
 ```
+
+The public corpus ([corpus/repos.tsv](corpus/repos.tsv)) verifies that `sysir lift` produces zero `E000` errors across clean production repos (`ripgrep`, `caddyserver/dist`, `uptime-kuma`, `GoogleCloudPlatform/microservices-demo`) while catching real policy findings on `bridgecrewio/terragoat` (`ORG003` open `0.0.0.0/0` egress), `containrrr/watchtower` (`ORG002` `docker.sock` mount), and `madhuakula/kubernetes-goat` (`ORG002` `hostPath` `docker.sock` mounts).

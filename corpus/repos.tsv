@@ -1,0 +1,9 @@
+# Public GitHub test-app corpus for `sysir lift` + `sysir check --rules examples/org-rules.sysir`
+# Columns (tab-separated): name	repo_url	expected_codes (comma-separated, or "clean")
+ripgrep	https://github.com/BurntSushi/ripgrep.git	clean
+caddy-dist	https://github.com/caddyserver/dist.git	clean
+uptime-kuma	https://github.com/louislam/uptime-kuma.git	clean
+k8s-boutique	https://github.com/GoogleCloudPlatform/microservices-demo.git	clean
+terragoat	https://github.com/bridgecrewio/terragoat.git	ORG003
+watchtower	https://github.com/containrrr/watchtower.git	ORG002
+kubernetes-goat	https://github.com/madhuakula/kubernetes-goat.git	ORG002
