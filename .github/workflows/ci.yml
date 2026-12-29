@@ -24,4 +24,17 @@ jobs:
           cargo run -- check --no-sorry examples/bio-lab.sysir
 
       - name: Self-lift check (respecting .sysirignore)
-        run: cargo run -- lift . | cargo run -- check -
+        run: |
+          set -o pipefail
+          cargo run -- lift . | cargo run -- check -
+
+      - name: Exercise sample-repo lift + custom rules + SARIF output
+        run: |
+          set +e
+          cargo run --quiet -- lift examples/sample-repo \
+            | cargo run --quiet -- check --rules examples/org-rules.sysir --format=sarif - > /tmp/sample.sarif
+          status=$?
+          set -e
+          test "$status" -eq 1
+          grep -q '"version": "2.1.0"' /tmp/sample.sarif
+          grep -q '"id": "ORG001"' /tmp/sample.sarif

@@ -107,6 +107,6 @@ pub fn line_col(src: &str, byte_offset: usize) -> (usize, usize, &str) {
         .find('\n')
         .map(|i| line_start + i)
         .unwrap_or(src.len());
-    let col = clamped - line_start + 1;
+    let col = src[line_start..clamped].chars().count() + 1;
     (line, col, &src[line_start..line_end])
 }

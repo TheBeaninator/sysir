@@ -705,6 +705,88 @@ fn check_well_formed_region(
                     ),
                 );
             }
+            if op.dialect == "policy" && op.name == "rule" {
+                match a.key.as_str() {
+                    "forbid_effect" if !matches!(a.value, AttrValue::Type(_)) => {
+                        diags.push(Diagnostic::error(
+                            "E000",
+                            "well-formed",
+                            "policy.rule attribute 'forbid_effect' must be a single type (use 'forbid_effects = [...]' for a list)",
+                            a.span,
+                        ));
+                    }
+                    "forbid_effects" => match &a.value {
+                        AttrValue::List(items) if items.iter().all(|i| i.as_type().is_some()) => {}
+                        _ => diags.push(Diagnostic::error(
+                            "E000",
+                            "well-formed",
+                            "policy.rule attribute 'forbid_effects' must be a list of types ([...])",
+                            a.span,
+                        )),
+                    },
+                    "require_attrs" => match &a.value {
+                        AttrValue::List(items) if items.iter().all(|i| i.as_str().is_some()) => {}
+                        _ => diags.push(Diagnostic::error(
+                            "E000",
+                            "well-formed",
+                            "policy.rule attribute 'require_attrs' must be a list of attribute names",
+                            a.span,
+                        )),
+                    },
+                    "require_attr" | "forbid_attr" | "code" | "match_op"
+                        if a.value.as_str().is_none() =>
+                    {
+                        diags.push(Diagnostic::error(
+                            "E000",
+                            "well-formed",
+                            format!("policy.rule attribute '{}' must be a string or identifier", a.key),
+                            a.span,
+                        ));
+                    }
+                    "forbid_attr_contains" | "message" | "help"
+                        if !matches!(a.value, AttrValue::Str(_)) =>
+                    {
+                        diags.push(Diagnostic::error(
+                            "E000",
+                            "well-formed",
+                            format!("policy.rule attribute '{}' must be a string literal", a.key),
+                            a.span,
+                        ));
+                    }
+                    _ => {}
+                }
+                if a.key == "code" && a.value.as_str() == Some("E000") {
+                    diags.push(Diagnostic::error(
+                        "E000",
+                        "well-formed",
+                        "policy.rule cannot use reserved code 'E000'",
+                        a.span,
+                    ));
+                }
+            }
+        }
+
+        if op.dialect == "policy" && op.name == "rule" {
+            let has_pred = op.attr("forbid_effect").is_some()
+                || op.attr("forbid_effects").is_some()
+                || op.attr("require_attr").is_some()
+                || op.attr("require_attrs").is_some()
+                || op.attr("forbid_attr").is_some()
+                || op.attr("forbid_attr_contains").is_some();
+            if !has_pred {
+                diags.push(
+                    Diagnostic::error(
+                        "E000",
+                        "well-formed",
+                        format!(
+                            "policy.rule @{} has no predicate (forbid_effect(s), require_attr(s), forbid_attr, or forbid_attr_contains)",
+                            op.symbol.as_deref().unwrap_or("unnamed")
+                        ),
+                        op.span,
+                    )
+                    .with_help("add at least one predicate so the rule cannot silently be a no-op"),
+                );
+            }
         }
 
         if let Some(sym) = &op.symbol {
@@ -906,6 +988,16 @@ pub fn verify_module(m: &Module) -> Vec<Diagnostic> {
 
 pub fn verify_module_with_coverage(m: &Module) -> VerifyReport {
     verify_module_with_rules(m, &[])
+}
+
+/// Validate an external `--rules` module with Pass 0 (`E000`) so typos or invalid
+/// `policy.rule` attributes never silently disable rules.
+pub fn verify_rules_module(m: &Module) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut seen_syms: HashMap<String, Span> = HashMap::new();
+    let empty_ssa: HashSet<String> = HashSet::new();
+    check_well_formed_region(&m.ops, &empty_ssa, &mut seen_syms, &mut diags);
+    diags
 }
 
 /// Verify `m` against all active built-in passes plus any user-defined `policy.rule` ops
@@ -2420,6 +2512,19 @@ fn rule_matches_op(pattern: &str, op: &Op) -> bool {
     op.full_name() == pattern
 }
 
+fn attr_value_contains_any(val: &AttrValue, needle: &str) -> bool {
+    match val {
+        AttrValue::Str(s)
+        | AttrValue::Ident(s)
+        | AttrValue::Symbol(s)
+        | AttrValue::Value(s)
+        | AttrValue::Quantity(s) => s.contains(needle),
+        AttrValue::List(items) => items.iter().any(|i| attr_value_contains_any(i, needle)),
+        AttrValue::Map(attrs) => attrs.iter().any(|a| attr_value_contains_any(&a.value, needle)),
+        _ => false,
+    }
+}
+
 fn check_policy_rules(ops: &[Op], rules: &[PolicyRule], diags: &mut Vec<Diagnostic>) {
     for op in ops {
         if !(op.dialect == "policy" && op.name == "rule") {
@@ -2428,39 +2533,44 @@ fn check_policy_rules(ops: &[Op], rules: &[PolicyRule], diags: &mut Vec<Diagnost
                 if !rule_matches_op(&rule.match_op, op) {
                     continue;
                 }
-                let mut violated = false;
+                let mut triggers: Vec<String> = Vec::new();
                 for forbidden in &rule.forbid_effects {
                     if effs.iter().any(|e| type_matches_forbidden(e, forbidden))
                         || caps.iter().any(|c| type_matches_forbidden(c, forbidden))
                     {
-                        violated = true;
+                        triggers.push(format!(
+                            "forbid_effect {}",
+                            crate::printer::format_type_expr(forbidden)
+                        ));
                     }
                 }
                 for req in &rule.require_attrs {
                     if op.attr(req).is_none() {
-                        violated = true;
+                        triggers.push(format!("missing require_attr '{}'", req));
                     }
                 }
                 if let Some(fa) = &rule.forbid_attr {
                     if op.attr(fa).is_some() {
-                        violated = true;
+                        triggers.push(format!("forbid_attr '{}'", fa));
                     }
                 }
                 if let Some(substr) = &rule.forbid_attr_contains {
-                    let needles = vec![substr.clone()];
-                    if op.attrs.iter().any(|a| a.key != "sorry" && attr_contains_prefix(&a.value, &needles)) {
-                        violated = true;
+                    if op.attrs.iter().any(|a| {
+                        a.key != "sorry" && attr_value_contains_any(&a.value, substr)
+                    }) {
+                        triggers.push(format!("forbid_attr_contains \"{}\"", substr));
                     }
                 }
-                if violated {
+                if !triggers.is_empty() {
                     let mut d = Diagnostic::error(
                         rule.code.clone(),
                         format!("policy:{}", rule.name),
                         format!(
-                            "{} ({}): {}",
+                            "{} ({}): {} [{}]",
                             op.full_name(),
                             op.symbol.as_deref().unwrap_or("unnamed"),
-                            rule.message
+                            rule.message,
+                            triggers.join("; ")
                         ),
                         op.span,
                     );

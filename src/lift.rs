@@ -15,11 +15,19 @@ pub fn lift_directory(root: &Path) -> Result<Module, String> {
     lift_directory_with_excludes(root, &[])
 }
 
+fn normalize_ignore(s: &str) -> String {
+    let mut t = s.trim().replace('\\', "/");
+    while let Some(stripped) = t.strip_prefix("./") {
+        t = stripped.to_string();
+    }
+    t.trim_matches('/').to_string()
+}
+
 /// Lift a directory into canonical SysIR while skipping `.sysirignore` entries and explicit `excludes`.
 pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<Module, String> {
     let mut ignore_patterns: Vec<String> = excludes
         .iter()
-        .map(|s| s.trim_matches('/').to_string())
+        .map(|s| normalize_ignore(s))
         .filter(|s| !s.is_empty())
         .collect();
     let ignore_file = root.join(".sysirignore");
@@ -27,7 +35,10 @@ pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<
         for line in raw.lines() {
             let t = line.trim();
             if !t.is_empty() && !t.starts_with('#') {
-                ignore_patterns.push(t.trim_matches('/').to_string());
+                let norm = normalize_ignore(t);
+                if !norm.is_empty() {
+                    ignore_patterns.push(norm);
+                }
             }
         }
     }
@@ -160,9 +171,11 @@ fn collect_files(
         {
             continue;
         }
-        if path.is_dir() {
+        // Never follow symlinks (prevents symlink cycle DoS and workspace escape)
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
             collect_files(root, &path, ignores, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             out.push(path);
         }
     }
@@ -420,6 +433,20 @@ fn lift_yaml_workloads(
     }
 }
 
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
 fn lift_docker_compose(
     _path: &Path,
     content: &str,
@@ -429,7 +456,7 @@ fn lift_docker_compose(
     let mut in_services = false;
     let mut services_indent: usize = 0;
     let mut current_svc: Option<(String, usize, Vec<String>, bool)> = None;
-    let mut in_volumes = false;
+    let mut volumes_indent: Option<usize> = None;
 
     let flush_svc = |svc: Option<(String, usize, Vec<String>, bool)>,
                      ops: &mut Vec<Op>,
@@ -469,9 +496,10 @@ fn lift_docker_compose(
         }
     };
 
-    for line in content.lines() {
+    for raw_line in content.lines() {
+        let line = strip_yaml_comment(raw_line);
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
@@ -499,27 +527,163 @@ fn lift_docker_compose(
             flush_svc(current_svc.take(), ops, used_syms);
             let svc_name = trimmed.trim_end_matches(':').trim().to_string();
             current_svc = Some((svc_name, indent, Vec::new(), false));
-            in_volumes = false;
+            volumes_indent = None;
             continue;
         }
         if let Some((_, _, ref mut mounts, ref mut privileged)) = current_svc {
-            if trimmed == "volumes:" {
-                in_volumes = true;
-            } else if trimmed == "privileged: true" {
-                *privileged = true;
-                in_volumes = false;
-            } else if in_volumes && trimmed.starts_with('-') {
-                let spec = trimmed.trim_start_matches('-').trim().trim_matches('"').trim_matches('\'');
-                let host = spec.split(':').next().unwrap_or("");
-                if host.starts_with('/') {
-                    mounts.push(host.to_string());
+            if let Some(vi) = volumes_indent {
+                if indent <= vi && !trimmed.starts_with('-') {
+                    volumes_indent = None;
                 }
-            } else if trimmed.ends_with(':') {
-                in_volumes = false;
+            }
+            if let Some(rest) = trimmed.strip_prefix("volumes:") {
+                let rest = rest.trim();
+                if rest.starts_with('[') && rest.ends_with(']') {
+                    for item in rest[1..rest.len() - 1].split(',') {
+                        let spec = item.trim().trim_matches('"').trim_matches('\'');
+                        let host = spec.split(':').next().unwrap_or("");
+                        if host.starts_with('/') {
+                            mounts.push(host.to_string());
+                        }
+                    }
+                    volumes_indent = None;
+                } else {
+                    volumes_indent = Some(indent);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("privileged:") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                if val == "true" {
+                    *privileged = true;
+                }
+                volumes_indent = None;
+            } else if volumes_indent.is_some() {
+                let item = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+                if let Some(src) = item.strip_prefix("source:") {
+                    let host = src.trim().trim_matches('"').trim_matches('\'');
+                    if host.starts_with('/') {
+                        mounts.push(host.to_string());
+                    }
+                } else if trimmed.starts_with('-') && !item.contains("type:") {
+                    let spec = item.trim_matches('"').trim_matches('\'');
+                    let host = spec.split(':').next().unwrap_or("");
+                    if host.starts_with('/') {
+                        mounts.push(host.to_string());
+                    }
+                }
             }
         }
     }
     flush_svc(current_svc.take(), ops, used_syms);
+}
+
+/// Strip HCL comments (`#`, `//`, `/* ... */`) while preserving `"..."` string literals intact.
+fn strip_hcl_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b[i] == b'#' || (i + 1 < n && b[i] == b'/' && b[i + 1] == b'/') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push(' ');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract brace-balanced bodies of inner HCL sub-blocks named `block_name` (e.g. `egress { ... }`).
+fn extract_hcl_subblocks(body: &str, block_name: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let bytes = body.as_bytes();
+    let n = bytes.len();
+    let nb = block_name.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+
+    while i < n {
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < n {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + nb.len() < n
+            && &bytes[i..i + nb.len()] == nb
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && !is_ident_byte(bytes[i + nb.len()])
+        {
+            let mut j = i + nb.len();
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'{' {
+                let start = j + 1;
+                let mut depth = 1usize;
+                j += 1;
+                let mut s_in_str = false;
+                while j < n && depth > 0 {
+                    if bytes[j] == b'"' {
+                        s_in_str = !s_in_str;
+                    } else if s_in_str && bytes[j] == b'\\' && j + 1 < n {
+                        j += 1;
+                    } else if !s_in_str {
+                        if bytes[j] == b'{' {
+                            depth += 1;
+                        } else if bytes[j] == b'}' {
+                            depth -= 1;
+                        }
+                    }
+                    j += 1;
+                }
+                blocks.push(body[start..j.saturating_sub(1)].to_string());
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    blocks
 }
 
 fn lift_terraform_hcl(
@@ -528,90 +692,139 @@ fn lift_terraform_hcl(
     used_syms: &mut BTreeSet<String>,
     profiles: &mut BTreeSet<&'static str>,
 ) {
-    let lines: Vec<&str> = content.lines().collect();
+    let clean = strip_hcl_comments(content);
+    let bytes = clean.as_bytes();
+    let n = bytes.len();
     let mut i = 0;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if let Some(rest) = t.strip_prefix("resource ") {
-            let quoted: Vec<&str> = rest
+
+    while i + 9 < n {
+        if &bytes[i..i + 8] == b"resource"
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes[i + 8].is_ascii_whitespace()
+        {
+            // Find the opening `{` of the resource block (even if on the next line)
+            let header_start = i;
+            let mut j = i + 8;
+            let mut in_str = false;
+            while j < n {
+                if bytes[j] == b'"' {
+                    in_str = !in_str;
+                } else if in_str && bytes[j] == b'\\' && j + 1 < n {
+                    j += 1;
+                } else if !in_str && bytes[j] == b'{' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= n || bytes[j] != b'{' {
+                i += 8;
+                continue;
+            }
+            let header = &clean[header_start..j];
+            let quoted: Vec<&str> = header
                 .split('"')
                 .enumerate()
                 .filter_map(|(idx, part)| if idx % 2 == 1 { Some(part) } else { None })
                 .collect();
-            if quoted.len() >= 2 {
-                let res_type = quoted[0];
-                let res_name = quoted[1];
-                // Collect brace-balanced block body
-                let mut depth: i32 = t.matches('{').count() as i32 - t.matches('}').count() as i32;
-                let mut body = String::new();
-                i += 1;
-                while i < lines.len() && depth > 0 {
-                    let l = lines[i];
-                    let stripped = l.split('#').next().unwrap_or("").split("//").next().unwrap_or("");
-                    depth += stripped.matches('{').count() as i32 - stripped.matches('}').count() as i32;
-                    body.push_str(stripped);
-                    body.push('\n');
-                    i += 1;
+            let body_start = j + 1;
+            let mut depth = 1usize;
+            j += 1;
+            let mut b_in_str = false;
+            while j < n && depth > 0 {
+                if bytes[j] == b'"' {
+                    b_in_str = !b_in_str;
+                } else if b_in_str && bytes[j] == b'\\' && j + 1 < n {
+                    j += 1;
+                } else if !b_in_str {
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                    }
                 }
+                j += 1;
+            }
+            let body = &clean[body_start..j.saturating_sub(1)];
+            i = j;
 
-                match res_type {
-                    "aws_security_group" | "google_compute_firewall" => {
-                        let open_egress = body.contains("egress")
-                            && (body.contains("0.0.0.0/0") || body.contains("::/0"));
-                        if open_egress {
-                            let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
-                            ops.push(Op {
-                                results: vec![],
-                                dialect: "deploy".into(),
-                                name: "unit".into(),
-                                symbol: Some(sym),
-                                operands: vec![],
-                                attrs: vec![Attr {
-                                    key: "effects".into(),
-                                    value: AttrValue::List(vec![AttrValue::Type(TypeExpr::Named {
-                                        dialect: "eff".into(),
-                                        name: "net_egress".into(),
-                                        args: vec![],
-                                    })]),
-                                    span: Span::default(),
-                                }],
-                                type_sig: None,
-                                region: vec![],
-                                span: Span::default(),
-                            });
-                        }
-                    }
-                    "aws_s3_bucket" | "aws_ebs_volume" | "google_storage_bucket" => {
-                        profiles.insert("storage-net");
-                        let is_cold = body.contains("GLACIER")
-                            || body.contains("ARCHIVE")
-                            || res_name.contains("archive")
-                            || res_name.contains("cold");
-                        let tier = if is_cold { "cold" } else { "stage" };
-                        let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
-                        ops.push(Op {
-                            results: vec![sym.clone()],
-                            dialect: "tier".into(),
-                            name: "vol".into(),
-                            symbol: Some(sym),
-                            operands: vec![],
-                            attrs: vec![attr_ident("tier", tier), attr_bool("removable", is_cold)],
-                            type_sig: Some(TypeSig {
-                                input: TypeExpr::Named {
-                                    dialect: "tier".into(),
-                                    name: "vol".into(),
-                                    args: vec![TypeArg::Ident(tier.into())],
-                                },
-                                output: None,
-                            }),
-                            region: vec![],
-                            span: Span::default(),
-                        });
-                    }
-                    _ => {}
-                }
+            if quoted.len() < 2 {
                 continue;
             }
+            let res_type = quoted[0];
+            let res_name = quoted[1];
+
+            let open_egress = match res_type {
+                "aws_security_group" => extract_hcl_subblocks(body, "egress")
+                    .iter()
+                    .any(|eg| eg.contains("0.0.0.0/0") || eg.contains("::/0")),
+                "aws_security_group_rule" => {
+                    let low = body.to_ascii_lowercase();
+                    low.contains("\"egress\"") && (low.contains("0.0.0.0/0") || low.contains("::/0"))
+                }
+                "aws_vpc_security_group_egress_rule" => {
+                    body.contains("0.0.0.0/0") || body.contains("::/0")
+                }
+                "google_compute_firewall" => {
+                    let low = body.to_ascii_lowercase();
+                    low.contains("direction")
+                        && low.contains("egress")
+                        && (low.contains("0.0.0.0/0") || low.contains("::/0"))
+                }
+                _ => false,
+            };
+
+            if open_egress {
+                let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
+                ops.push(Op {
+                    results: vec![],
+                    dialect: "deploy".into(),
+                    name: "unit".into(),
+                    symbol: Some(sym),
+                    operands: vec![],
+                    attrs: vec![Attr {
+                        key: "effects".into(),
+                        value: AttrValue::List(vec![AttrValue::Type(TypeExpr::Named {
+                            dialect: "eff".into(),
+                            name: "net_egress".into(),
+                            args: vec![],
+                        })]),
+                        span: Span::default(),
+                    }],
+                    type_sig: None,
+                    region: vec![],
+                    span: Span::default(),
+                });
+            } else if matches!(
+                res_type,
+                "aws_s3_bucket" | "aws_ebs_volume" | "google_storage_bucket"
+            ) {
+                profiles.insert("storage-net");
+                let is_cold = body.contains("GLACIER")
+                    || body.contains("ARCHIVE")
+                    || res_name.contains("archive")
+                    || res_name.contains("cold");
+                let tier = if is_cold { "cold" } else { "stage" };
+                let sym = unique_sym(used_syms, &format!("tf_{}", res_name));
+                ops.push(Op {
+                    results: vec![sym.clone()],
+                    dialect: "tier".into(),
+                    name: "vol".into(),
+                    symbol: Some(sym),
+                    operands: vec![],
+                    attrs: vec![attr_ident("tier", tier), attr_bool("removable", is_cold)],
+                    type_sig: Some(TypeSig {
+                        input: TypeExpr::Named {
+                            dialect: "tier".into(),
+                            name: "vol".into(),
+                            args: vec![TypeArg::Ident(tier.into())],
+                        },
+                        output: None,
+                    }),
+                    region: vec![],
+                    span: Span::default(),
+                });
+            }
+            continue;
         }
         i += 1;
     }

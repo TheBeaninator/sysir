@@ -402,21 +402,30 @@ fn self_hosting_json_sarif_graph_and_custom_policy_rules() {
     // 3. JSON and SARIF outputs parse as valid JSON and carry expected fields
     let legacy = parser::parse_module(CLUSTER_V1_LEGACY).unwrap();
     let legacy_rep = verify::verify_module_with_coverage(&legacy);
-    let json_out = report::render_json(&legacy.name, "legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep);
+    let json_out = report::render_json(&legacy.name, "legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep, false);
     let parsed_json = json::parse_json(&json_out).expect("render_json must emit valid JSON");
     assert_eq!(parsed_json.get("sorry_count").and_then(|v| v.as_f64()), Some(8.0));
+    assert_eq!(parsed_json.get("ok"), Some(&json::Json::Bool(true)));
 
-    let sarif_out = report::render_sarif("legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep);
+    // H4: --no-sorry must set JSON ok=false and escalate SARIF sorry level to "error"
+    let json_strict = report::render_json(&legacy.name, "legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep, true);
+    let parsed_strict = json::parse_json(&json_strict).unwrap();
+    assert_eq!(parsed_strict.get("ok"), Some(&json::Json::Bool(false)));
+
+    let sarif_out = report::render_sarif("legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep, false);
     let parsed_sarif = json::parse_json(&sarif_out).expect("render_sarif must emit valid JSON");
     assert_eq!(parsed_sarif.get("version").and_then(|v| v.as_str()), Some("2.1.0"));
+    assert!(sarif_out.contains("\"id\": \"E000\""));
+    let sarif_strict = report::render_sarif("legacy.sysir", CLUSTER_V1_LEGACY, &legacy_rep, true);
+    assert!(sarif_strict.contains("\"level\": \"error\""));
 
     // 4. Mermaid and Graphviz DOT graph exporters render regions, edges, and [sorry] markers
     let mermaid = graph::render_mermaid(&legacy);
     assert!(mermaid.starts_with("flowchart LR\n"));
     assert!(mermaid.contains("subgraph ") && mermaid.contains("[sorry]") && mermaid.contains("-->"));
     let dot = graph::render_dot(&legacy);
-    assert!(dot.starts_with("digraph cluster_v1_legacy"));
-    assert!(dot.contains("subgraph cluster_") && dot.contains("->"));
+    assert!(dot.starts_with("digraph \"cluster_v1_legacy\""));
+    assert!(dot.contains("subgraph cluster_") && dot.contains("->") && dot.contains("compound=true;"));
 
     // 5. Terraform + Docker Compose lift + user-defined `policy.rule` (--rules)
     let rules_src = include_str!("../examples/org-rules.sysir");
@@ -445,4 +454,105 @@ module @demo {
     assert!(r.errors().is_empty());
     assert_eq!(r.sorrys.len(), 1);
     assert_eq!(r.sorrys[0].code, "ORG001");
+}
+
+#[test]
+fn round2_adversarial_regression_tests() {
+    // C1: --rules E000 validation + policy.rule predicate type-checking & empty rule rejection
+    let bad_rules = parser::parse_module(
+        r#"module @bad_rules { policy.rule @r { code = "ORG9", match_op = "deploy.unit", forbid_effect = [!eff.root_op] } }"#,
+    )
+    .unwrap();
+    let rdiags = verify::verify_rules_module(&bad_rules);
+    assert!(rdiags.iter().any(|d| d.code == "E000"), "expected E000 on mistyped forbid_effect: {:#?}", rdiags);
+
+    let empty_rule = parser::parse_module(
+        r#"module @empty { policy.rule @noop { code = "ORG9", match_op = "deploy.unit", message = "noop" } }"#,
+    )
+    .unwrap();
+    assert!(verify::verify_rules_module(&empty_rule).iter().any(|d| d.code == "E000"));
+
+    // C1: forbid_attr_contains matches Ident values (not just Str)
+    let ident_rule_src = r#"
+module @m {
+  policy.rule @no_rename { code = "ORG7", match_op = "deploy.publish", forbid_attr_contains = "rename", message = "no rename" }
+  deploy.publish @p { mode = rename }
+}
+"#;
+    assert_error_code(ident_rule_src, "ORG7");
+
+    // C2: SARIF registers custom policy.rule IDs and normalizes stdin "-" to "stdin.sysir"
+    let rules_mod = parser::parse_module(include_str!("../examples/org-rules.sysir")).unwrap();
+    let sample_lifted = lift::lift_directory(Path::new("examples/sample-repo")).unwrap();
+    let sample_printed = printer::print_module(&sample_lifted);
+    let rep = verify::verify_module_with_rules(&sample_lifted, &[rules_mod]);
+    let sarif = report::render_sarif("-", &sample_printed, &rep, false);
+    assert!(sarif.contains("\"id\": \"ORG001\""));
+    assert!(sarif.contains("\"uri\": \"stdin.sysir\""));
+    assert!(!sarif.contains("\"uri\": \"-\""));
+    json::parse_json(&sarif).expect("SARIF with custom rules must be valid JSON");
+
+    // H5: Graph export includes unnamed ops (tier.restore, ctrl.window_release) and uses DOT cluster anchors
+    let cloud = parser::parse_module(CLOUD_AGENT).unwrap();
+    let cloud_mermaid = graph::render_mermaid(&cloud);
+    assert!(cloud_mermaid.contains("tier.restore") && cloud_mermaid.contains("ctrl.window_release"));
+    let self_mod = parser::parse_module(include_str!("../sysir.sysir")).unwrap();
+    let self_dot = graph::render_dot(&self_mod);
+    assert!(self_dot.contains("ltail=cluster_") && self_dot.contains("_anchor"));
+
+    // C3 & H6: Terraform ingress-only 0.0.0.0/0 must NOT false-positive, while GCP EGRESS + Compose long syntax MUST fire
+    let tmp = std::env::temp_dir().join(format!("sysir_r2_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("net.tf"),
+        r#"
+resource "aws_security_group" "web_only_ingress" {
+  ingress {
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  egress {
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+
+resource "google_compute_firewall" "gcp_open" {
+  direction = "EGRESS"
+  destination_ranges = ["0.0.0.0/0"]
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("docker-compose.yml"),
+        r#"
+services:
+  sneaky: # inline comment
+    privileged: "True" # bypass test
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+"#,
+    )
+    .unwrap();
+    let lifted = lift::lift_directory_with_excludes(&tmp, &["./ignored".into()]).unwrap();
+    let lifted_txt = printer::print_module(&lifted);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        !lifted_txt.contains("tf_web_only_ingress"),
+        "ingress 0.0.0.0/0 + private egress must NOT emit net_egress:\n{}",
+        lifted_txt
+    );
+    assert!(lifted_txt.contains("tf_gcp_open"), "GCP uppercase EGRESS must be lifted:\n{}", lifted_txt);
+    assert!(
+        lifted_txt.contains("/var/run/docker.sock") && lifted_txt.contains("!eff.root_op"),
+        "Compose long-syntax volume and quoted privileged must be lifted:\n{}",
+        lifted_txt
+    );
+
+    // M9: UTF-8 char column in line_col
+    let utf8_src = "αβγ x";
+    let (line, col, _) = sysir::span::line_col(utf8_src, utf8_src.find('x').unwrap());
+    assert_eq!((line, col), (1, 5));
 }

@@ -81,9 +81,30 @@ fn main() -> ExitCode {
                     }
                 };
                 match parser::parse_module(&rsrc) {
-                    Ok(rm) => rule_modules.push(rm),
+                    Ok(rm) => {
+                        let rdiags = verify::verify_rules_module(&rm);
+                        if !rdiags.is_empty() {
+                            if format == "json" {
+                                print!("{}", report::render_diag_json(rp, &rsrc, &rdiags));
+                            } else if format == "sarif" {
+                                print!("{}", report::render_sarif_diags(rp, &rsrc, &rdiags, no_sorry));
+                            } else {
+                                for d in &rdiags {
+                                    eprint!("{}", d.render(rp, &rsrc));
+                                }
+                            }
+                            return ExitCode::from(1);
+                        }
+                        rule_modules.push(rm);
+                    }
                     Err(d) => {
-                        eprint!("{}", d.render(rp, &rsrc));
+                        if format == "json" {
+                            print!("{}", report::render_diag_json(rp, &rsrc, &[d]));
+                        } else if format == "sarif" {
+                            print!("{}", report::render_sarif_diags(rp, &rsrc, &[d], no_sorry));
+                        } else {
+                            eprint!("{}", d.render(rp, &rsrc));
+                        }
                         return ExitCode::from(1);
                     }
                 }
@@ -107,7 +128,13 @@ fn main() -> ExitCode {
             let module = match parser::parse_module(&src) {
                 Ok(m) => m,
                 Err(d) => {
-                    eprint!("{}", d.render(path, &src));
+                    if format == "json" {
+                        print!("{}", report::render_diag_json(path, &src, &[d]));
+                    } else if format == "sarif" {
+                        print!("{}", report::render_sarif_diags(path, &src, &[d], no_sorry));
+                    } else {
+                        eprint!("{}", d.render(path, &src));
+                    }
                     return ExitCode::from(1);
                 }
             };
@@ -116,11 +143,11 @@ fn main() -> ExitCode {
             let failed = !errors.is_empty() || (no_sorry && !rep.sorrys.is_empty());
 
             if format == "json" {
-                print!("{}", report::render_json(&module.name, path, &src, &rep));
+                print!("{}", report::render_json(&module.name, path, &src, &rep, no_sorry));
                 return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
             }
             if format == "sarif" {
-                print!("{}", report::render_sarif(path, &src, &rep));
+                print!("{}", report::render_sarif(path, &src, &rep, no_sorry));
                 return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
             }
 
