@@ -256,3 +256,23 @@ Suppose you need to merge a new path-taking tool `@read_logs` before `openat2` s
 - **Release gate CI (`sysir check --no-sorry system.sysir`)** blocks production release until `SEC-412` is resolved.
 - Once `kernel_openat2_no_symlinks = true` lands, if the developer forgets to delete the `sorry`, `sysir check` emits `warning[E016] (sorry-stale): unused sorry on tool.def @read_logs — invariant now passes cleanly; remove this sorry`.
 - `sysir impact` logs `[CLOSED] sorry[E016] on tool.def @read_logs [via SEC-412]`.
+
+---
+
+## Step 4 — Upgrading a Legacy Application (The Ratchet Workflow)
+
+When modernizing an old Java, Scala, Clojure, or infrastructure-heavy application, you rarely start clean. SysIR supports a 3-step ratchet so you can adopt it on Day 1 without blocking merges:
+
+```bash
+# Day 1: lift the legacy repo and stamp honest sorry debt onto every existing violation
+sysir lift /path/to/legacy-app \
+  | sysir baseline --rules examples/jvm-legacy-rules.sysir --reason "legacy baseline" - \
+  > legacy.sysir
+
+# Day 2..N (CI): forbid unmarked errors AND forbid adding any new sorry debt
+sysir check --rules examples/jvm-legacy-rules.sysir legacy.sysir
+sysir impact --no-new-debt --rules examples/jvm-legacy-rules.sysir origin-legacy.sysir legacy.sysir
+
+# Cutover: once all sorrys are burned down to 0, lock the gate
+sysir check --no-sorry --rules examples/jvm-legacy-rules.sysir legacy.sysir
+```

@@ -70,8 +70,12 @@ SysIR separates its **general compiler core** (`core` profile + SSA/linear/effec
 ## Usage
 
 ```bash
-# Experimental heuristic bootstrapper: lift systemd, NFS exports, Terraform HCL, Compose, K8s hostPath, and Rust
+# Experimental heuristic bootstrapper: lift systemd, NFS exports, Terraform HCL, Compose, K8s hostPath, Rust, and JVM (Java/Scala/Clojure)
 cargo run -- lift examples/sample-repo | cargo run -- check --rules examples/org-rules.sysir -
+
+# Legacy app upgrade ratchet: stamp Day-1 sorry baseline, then forbid new debt on PRs
+cargo run -- lift examples/sample-repo | cargo run -- baseline --rules examples/org-rules.sysir - > /tmp/legacy.sysir
+cargo run -- impact --no-new-debt examples/cluster-v1-legacy.sysir examples/cluster-v2-clean.sysir
 
 # Self-hosting check on SysIR itself (and `.sysirignore`-aware self-lift)
 cargo run -- check --no-sorry sysir.sysir
@@ -126,8 +130,8 @@ See [docs/TUTORIAL.md](docs/TUTORIAL.md) for a step-by-step walkthrough (design 
 # Offline unit + integration tests (12 tests, zero external crates)
 cargo test
 
-# Live smoke test against 7 real public GitHub repos (Rust, systemd, Terraform, Compose, K8s)
+# Live smoke test against 14 real public GitHub repos (Rust, systemd, Terraform, Compose, K8s, Java, Scala, Clojure)
 ./scripts/run-corpus.sh
 ```
 
-The public corpus ([corpus/repos.tsv](corpus/repos.tsv)) verifies that `sysir lift` produces zero `E000` errors across clean production repos (`ripgrep`, `caddyserver/dist`, `uptime-kuma`, `GoogleCloudPlatform/microservices-demo`) while catching real policy findings on `bridgecrewio/terragoat` (`ORG003` open `0.0.0.0/0` egress), `containrrr/watchtower` (`ORG002` `docker.sock` mount), and `madhuakula/kubernetes-goat` (`ORG002` `hostPath` `docker.sock` mounts).
+The public corpus ([corpus/repos.tsv](corpus/repos.tsv)) verifies that `sysir lift` + `sysir baseline` produce zero `E000` errors across clean production repos (`ripgrep`, `caddyserver/dist`, `uptime-kuma`, `GoogleCloudPlatform/microservices-demo`, `spring-petclinic`, `scalatra`, `ring`) while catching real policy findings and stamping passing Day-1 baselines on `bridgecrewio/terragoat` (`ORG003`), `containrrr/watchtower` (`ORG002`), `madhuakula/kubernetes-goat` (`ORG002`), `WebGoat/WebGoat` (`JVM001,JVM002`), `junit-team/junit4` (`JVM002`), `twitter/finagle` (`JVM002`), and `technomancy/leiningen` (`JVM001,JVM002`).

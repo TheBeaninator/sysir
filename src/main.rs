@@ -294,11 +294,177 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "impact" => {
-            let (Some(old_path), Some(new_path)) = (args.get(1), args.get(2)) else {
-                eprintln!("error: usage: sysir impact <old.sysir> <new.sysir>");
+        "baseline" => {
+            let mut path_opt: Option<&str> = None;
+            let mut rule_paths: Vec<String> = Vec::new();
+            let mut reason = "legacy baseline".to_string();
+            let mut ticket: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--rules" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --rules requires a <rules.sysir> path");
+                        return ExitCode::from(2);
+                    };
+                    rule_paths.push(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--rules=") {
+                    rule_paths.push(val.to_string());
+                    i += 1;
+                } else if a == "--reason" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --reason requires text");
+                        return ExitCode::from(2);
+                    };
+                    reason = val.clone();
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--reason=") {
+                    reason = val.to_string();
+                    i += 1;
+                } else if a == "--ticket" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --ticket requires an ID");
+                        return ExitCode::from(2);
+                    };
+                    ticket = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--ticket=") {
+                    ticket = Some(val.to_string());
+                    i += 1;
+                } else if a.starts_with('-') && a != "-" {
+                    eprintln!("error: unknown baseline flag '{}'", a);
+                    return ExitCode::from(2);
+                } else if path_opt.is_none() {
+                    path_opt = Some(a);
+                    i += 1;
+                } else {
+                    eprintln!("error: unexpected extra argument '{}'", a);
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(path) = path_opt else {
+                eprintln!("error: usage: sysir baseline [--rules <r.sysir>] [--reason <text>] [--ticket <id>] <file.sysir|->");
                 return ExitCode::from(2);
             };
+            let mut rule_modules = Vec::new();
+            for rp in &rule_paths {
+                let rsrc = match fs::read_to_string(rp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read rules '{}': {}", rp, e);
+                        return ExitCode::from(2);
+                    }
+                };
+                match parser::parse_module(&rsrc) {
+                    Ok(rm) => {
+                        let rdiags = verify::verify_rules_module(&rm);
+                        if !rdiags.is_empty() {
+                            for d in &rdiags {
+                                eprint!("{}", d.render(rp, &rsrc));
+                            }
+                            return ExitCode::from(1);
+                        }
+                        rule_modules.push(rm);
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render(rp, &rsrc));
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let src = if path == "-" {
+                let mut buf = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read stdin: {}", e);
+                    return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {}", path, e);
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let mut module = match parser::parse_module(&src) {
+                Ok(m) => m,
+                Err(d) => {
+                    eprint!("{}", d.render(path, &src));
+                    return ExitCode::from(1);
+                }
+            };
+            let stamped = verify::stamp_baseline(
+                &mut module,
+                &rule_modules,
+                &reason,
+                ticket.as_deref(),
+            );
+            eprintln!("baseline: stamped {} sorry debt entry(s) on @{}", stamped, module.name);
+            print!("{}", printer::print_module(&module));
+            ExitCode::SUCCESS
+        }
+        "impact" => {
+            let mut no_new_debt = false;
+            let mut rule_paths: Vec<String> = Vec::new();
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--no-new-debt" {
+                    no_new_debt = true;
+                    i += 1;
+                } else if a == "--rules" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: --rules requires a <rules.sysir> path");
+                        return ExitCode::from(2);
+                    };
+                    rule_paths.push(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--rules=") {
+                    rule_paths.push(val.to_string());
+                    i += 1;
+                } else if a.starts_with('-') {
+                    eprintln!("error: unknown impact flag '{}'", a);
+                    return ExitCode::from(2);
+                } else {
+                    positional.push(a);
+                    i += 1;
+                }
+            }
+            if positional.len() != 2 {
+                eprintln!("error: usage: sysir impact [--no-new-debt] [--rules <r.sysir>] <old.sysir> <new.sysir>");
+                return ExitCode::from(2);
+            }
+            let (old_path, new_path) = (positional[0], positional[1]);
+            let mut rule_modules = Vec::new();
+            for rp in &rule_paths {
+                let rsrc = match fs::read_to_string(rp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read rules '{}': {}", rp, e);
+                        return ExitCode::from(2);
+                    }
+                };
+                match parser::parse_module(&rsrc) {
+                    Ok(rm) => {
+                        let rdiags = verify::verify_rules_module(&rm);
+                        if !rdiags.is_empty() {
+                            for d in &rdiags {
+                                eprint!("{}", d.render(rp, &rsrc));
+                            }
+                            return ExitCode::from(1);
+                        }
+                        rule_modules.push(rm);
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render(rp, &rsrc));
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             let old_src = match fs::read_to_string(old_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -344,8 +510,9 @@ fn main() -> ExitCode {
                     println!("  @{} / %{} -> {}", sym, sym, consumers.join(", "));
                 }
             }
-            let old_rep = verify::verify_module_with_coverage(&old_mod);
-            let new_rep = verify::verify_module_with_coverage(&new_mod);
+            let old_rep = verify::verify_module_with_rules(&old_mod, &rule_modules);
+            let new_rep = verify::verify_module_with_rules(&new_mod, &rule_modules);
+            let mut new_debt_count = 0usize;
             if !old_rep.sorrys.is_empty() || !new_rep.sorrys.is_empty() {
                 println!(
                     "\nMigration debt (sorry): {} -> {}",
@@ -372,12 +539,13 @@ fn main() -> ExitCode {
                         .iter()
                         .any(|s| s.code == n.code && s.op_label == n.op_label);
                     if !was_open {
+                        new_debt_count += 1;
                         println!("  [NEW!]   sorry[{}] on {}: {}", n.code, n.op_label, n.reason);
                     }
                 }
             }
             let errs = new_rep.errors();
-            if errs.is_empty() {
+            if errs.is_empty() && !(no_new_debt && new_debt_count > 0) {
                 let active_total = new_rep.active_passes().len();
                 let vacuous = new_rep.vacuous_passes();
                 let exercised = active_total - vacuous.len();
@@ -403,6 +571,12 @@ fn main() -> ExitCode {
                     );
                 }
                 ExitCode::SUCCESS
+            } else if errs.is_empty() && no_new_debt && new_debt_count > 0 {
+                eprintln!(
+                    "\nfailed (--no-new-debt): @{} introduced {} new sorry debt(s)",
+                    new_mod.name, new_debt_count
+                );
+                ExitCode::from(1)
             } else {
                 println!("\nverify: {} error(s) in new IR:", errs.len());
                 for d in &new_rep.diags {
@@ -596,10 +770,11 @@ fn print_usage() {
         "sysir — standalone parser, formatter, verifier, impact analyzer, graph exporter, and live auditor for SysIR\n\n\
          USAGE:\n  \
            sysir check [--no-sorry] [--format=text|json|sarif] [--rules <r.sysir>] <file|->  Verify IR\n  \
-           sysir lift [--exclude <path>]... <repo_dir>                                      Lift systemd/NFS/TF/Compose/K8s/Rust to .sysir\n  \
+           sysir baseline [--rules <r.sysir>] [--reason <text>] [--ticket <id>] <file|->     Stamp sorry debt on broken legacy IR\n  \
+           sysir lift [--exclude <path>]... <repo_dir>                                      Lift systemd/NFS/TF/Compose/K8s/Rust/JVM to .sysir\n  \
            sysir graph [--format=mermaid|dot] <file.sysir | ->                              Export topology & SSA dependency graph\n  \
            sysir audit <file.sysir> --probe <p.json> --layout <l.json>                      Reconcile spec against live probe/layout\n  \
-           sysir impact <old.sysir> <new.sysir>                                             Show change impact, consumers, sorry delta\n  \
+           sysir impact [--no-new-debt] [--rules <r.sysir>] <old.sysir> <new.sysir>         Show change impact, consumers, sorry delta\n  \
            sysir fmt <file.sysir | ->                                                       Print canonical SSA SysIR\n  \
            sysir passes                                                                     List all built-in verification passes\n  \
            sysir dump-ast <file.sysir | ->                                                  Dump parsed AST"

@@ -119,6 +119,24 @@ pub fn lift_directory_with_excludes(root: &Path, excludes: &[String]) -> Result<
         }
     }
 
+    // Pass 6: JVM source (*.java, *.scala, *.clj, *.cljc) -> deploy.unit with observed !eff.shell / !eff.fileless_exec
+    for path in &files {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "java" | "scala" | "clj" | "cljc") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.contains("/test/") || rel.starts_with("test/") || rel.contains("/tests/") {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(path) {
+                lift_jvm_source(path, ext, &content, &mut ops, &mut used_syms);
+            }
+        }
+    }
+
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mod_name = sanitize_ident(
         canon
@@ -1122,6 +1140,133 @@ fn lift_rust_source(
             symbol: Some(sym),
             operands: vec![],
             attrs,
+            type_sig: None,
+            region: vec![],
+            span: Span::default(),
+        });
+    }
+}
+
+fn strip_clojure_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in src.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == ';' {
+            in_comment = true;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn lift_jvm_source(
+    path: &Path,
+    ext: &str,
+    content: &str,
+    ops: &mut Vec<Op>,
+    used_syms: &mut BTreeSet<String>,
+) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("jvm");
+    let mut effects: Vec<AttrValue> = Vec::new();
+
+    match ext {
+        "java" | "scala" => {
+            let code_no_comments = strip_rust_lexical(content, false);
+            let code_no_strings = strip_rust_lexical(content, true);
+
+            let has_shell = code_no_strings.contains("Runtime.getRuntime().exec(")
+                || code_no_strings.contains("getRuntime().exec(")
+                || (ext == "scala"
+                    && code_no_strings.contains("scala.sys.process")
+                    && (code_no_strings.contains("Process(")
+                        || code_no_strings.contains(".!!")
+                        || code_no_strings.contains(".!")))
+                || ["\"sh\"", "\"bash\"", "\"/bin/sh\"", "\"/bin/bash\""]
+                    .iter()
+                    .any(|sh| code_no_comments.contains(&format!("ProcessBuilder({}", sh)));
+
+            let has_fileless = (code_no_strings.contains("ObjectInputStream")
+                && code_no_strings.contains("readObject("))
+                || code_no_strings.contains("ScriptEngineManager");
+
+            if has_shell {
+                effects.push(AttrValue::Type(TypeExpr::Named {
+                    dialect: "eff".into(),
+                    name: "shell".into(),
+                    args: vec![],
+                }));
+            }
+            if has_fileless {
+                effects.push(AttrValue::Type(TypeExpr::Named {
+                    dialect: "eff".into(),
+                    name: "fileless_exec".into(),
+                    args: vec![],
+                }));
+            }
+        }
+        "clj" | "cljc" => {
+            let clean = strip_clojure_comments(content);
+            let has_shell = (clean.contains("clojure.java.shell")
+                && (clean.contains("(sh ") || clean.contains("shell/sh")))
+                || clean.contains("clojure.java.shell/sh");
+            let has_fileless = clean.contains("(load-string ")
+                || (clean.contains("(eval ") && clean.contains("read-string"));
+
+            if has_shell {
+                effects.push(AttrValue::Type(TypeExpr::Named {
+                    dialect: "eff".into(),
+                    name: "shell".into(),
+                    args: vec![],
+                }));
+            }
+            if has_fileless {
+                effects.push(AttrValue::Type(TypeExpr::Named {
+                    dialect: "eff".into(),
+                    name: "fileless_exec".into(),
+                    args: vec![],
+                }));
+            }
+        }
+        _ => {}
+    }
+
+    if !effects.is_empty() {
+        let sym = unique_sym(used_syms, &format!("{}_{}", ext, stem));
+        ops.push(Op {
+            results: vec![],
+            dialect: "deploy".into(),
+            name: "unit".into(),
+            symbol: Some(sym),
+            operands: vec![],
+            attrs: vec![Attr {
+                key: "effects".into(),
+                value: AttrValue::List(effects),
+                span: Span::default(),
+            }],
             type_sig: None,
             region: vec![],
             span: Span::default(),

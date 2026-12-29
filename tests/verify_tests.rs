@@ -556,3 +556,68 @@ services:
     let (line, col, _) = sysir::span::line_col(utf8_src, utf8_src.find('x').unwrap());
     assert_eq!((line, col), (1, 5));
 }
+
+#[test]
+fn baseline_ratchet_and_jvm_lifters() {
+    // 1. Lift Java, Scala, and Clojure legacy sources (skipping test/ and comments)
+    let tmp = std::env::temp_dir().join(format!("sysir_jvm_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src/main")).unwrap();
+    std::fs::create_dir_all(tmp.join("src/test")).unwrap();
+
+    std::fs::write(
+        tmp.join("src/main/LegacyServlet.java"),
+        r#"
+        import java.io.ObjectInputStream;
+        class LegacyServlet {
+            void handle(ObjectInputStream in) throws Exception {
+                in.readObject();
+                Runtime.getRuntime().exec("ls");
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/main/Runner.scala"),
+        r#"
+        import scala.sys.process._
+        object Runner { def go(): String = "uptime".!! }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/main/core.clj"),
+        r#"
+        (ns legacy.core (:require [clojure.java.shell :as shell]))
+        ;; (load-string "commented out")
+        (defn run [] (shell/sh "ls") (load-string "(+ 1 2)"))
+        "#,
+    )
+    .unwrap();
+    // Test directory must be skipped
+    std::fs::write(
+        tmp.join("src/test/MockTest.java"),
+        r#"class MockTest { void t() throws Exception { Runtime.getRuntime().exec("echo"); } }"#,
+    )
+    .unwrap();
+
+    let lifted = lift::lift_directory(&tmp).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let lifted_src = printer::print_module(&lifted);
+    assert!(!lifted_src.contains("mocktest"), "src/test/ must be ignored:\n{}", lifted_src);
+
+    let jvm_rules = parser::parse_module(include_str!("../examples/jvm-legacy-rules.sysir")).unwrap();
+    let mut parsed = parser::parse_module(&lifted_src).unwrap();
+    let raw_rep = verify::verify_module_with_rules(&parsed, &[jvm_rules.clone()]);
+    assert!(raw_rep.errors().len() >= 4, "expected JVM001 + JVM002 across Java/Scala/Clojure, got {:#?}", raw_rep.errors());
+
+    // 2. `stamp_baseline` stamps sorry debt (including list-of-maps on multi-error ops) and makes check pass
+    let stamped = verify::stamp_baseline(&mut parsed, &[jvm_rules.clone()], "legacy baseline", Some("MOD-1"));
+    assert!(stamped >= 4);
+    let baselined_src = printer::print_module(&parsed);
+    let baselined_mod = parser::parse_module(&baselined_src).unwrap();
+    let base_rep = verify::verify_module_with_rules(&baselined_mod, &[jvm_rules]);
+    assert!(base_rep.errors().is_empty(), "baselined IR must pass with 0 errors: {:#?}", base_rep.errors());
+    assert_eq!(base_rep.sorrys.len(), stamped);
+}

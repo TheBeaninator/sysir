@@ -1179,6 +1179,103 @@ pub fn verify_module_with_rules(m: &Module, rule_modules: &[Module]) -> VerifyRe
     }
 }
 
+/// Automatically stamp op-scoped `sorry` debt onto every non-E000 failing op in `m`,
+/// turning a broken legacy IR into a passing Day-1 baseline for incremental burn-down.
+pub fn stamp_baseline(
+    m: &mut Module,
+    rule_modules: &[Module],
+    reason: &str,
+    ticket: Option<&str>,
+) -> usize {
+    let rep = verify_module_with_rules(m, rule_modules);
+    let mut stamped = 0usize;
+    for d in rep.errors() {
+        if d.code == "E000" {
+            continue;
+        }
+        if attach_sorry_to_innermost(&mut m.ops, d.span, &d.code, reason, ticket) {
+            stamped += 1;
+        }
+    }
+    stamped
+}
+
+fn make_sorry_map(code: &str, reason: &str, ticket: Option<&str>) -> AttrValue {
+    let mut fields = vec![
+        Attr {
+            key: "code".into(),
+            value: AttrValue::Str(code.into()),
+            span: Span::default(),
+        },
+        Attr {
+            key: "reason".into(),
+            value: AttrValue::Str(reason.into()),
+            span: Span::default(),
+        },
+    ];
+    if let Some(t) = ticket {
+        fields.push(Attr {
+            key: "ticket".into(),
+            value: AttrValue::Str(t.into()),
+            span: Span::default(),
+        });
+    }
+    AttrValue::Map(fields)
+}
+
+fn sorry_map_has_code(val: &AttrValue, code: &str) -> bool {
+    match val {
+        AttrValue::Map(attrs) => attrs
+            .iter()
+            .any(|a| a.key == "code" && a.value.as_str() == Some(code)),
+        AttrValue::List(items) => items.iter().any(|i| sorry_map_has_code(i, code)),
+        _ => false,
+    }
+}
+
+fn attach_sorry_to_innermost(
+    ops: &mut [Op],
+    target_span: Span,
+    code: &str,
+    reason: &str,
+    ticket: Option<&str>,
+) -> bool {
+    for op in ops.iter_mut() {
+        if target_span.start >= op.span.start && target_span.end <= op.span.end {
+            // Recurse into children first so we attach to the innermost op
+            if !op.region.is_empty()
+                && attach_sorry_to_innermost(&mut op.region, target_span, code, reason, ticket)
+            {
+                return true;
+            }
+            let entry = make_sorry_map(code, reason, ticket);
+            if let Some(existing) = op.attrs.iter_mut().find(|a| a.key == "sorry") {
+                if sorry_map_has_code(&existing.value, code) {
+                    return false;
+                }
+                match &mut existing.value {
+                    AttrValue::List(items) => items.push(entry),
+                    prev => {
+                        let old = std::mem::replace(prev, AttrValue::List(Vec::new()));
+                        if let AttrValue::List(items) = prev {
+                            items.push(old);
+                            items.push(entry);
+                        }
+                    }
+                }
+            } else {
+                op.attrs.push(Attr {
+                    key: "sorry".into(),
+                    value: entry,
+                    span: Span::default(),
+                });
+            }
+            return true;
+        }
+    }
+    false
+}
+
 struct DeclaredSorry {
     code: String,
     op_label: String,

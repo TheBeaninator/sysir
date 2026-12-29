@@ -4,12 +4,12 @@
 module @sysir_self { profiles = ["core"] } {
   cap.region @offline_compiler { egress = none, threat_model = "untrusted_inputs" } {
     %cli_ops = cap.closed_set @cli_commands {
-      ops = [check, impact, audit, lift, graph, fmt, passes, dump_ast]
+      ops = [check, baseline, impact, audit, lift, graph, fmt, passes, dump_ast]
     }
 
     ctrl.daemon @sysir_cli {
       root_set = %cli_ops,
-      root_ops_used = [check, impact, audit, lift, graph, fmt, passes, dump_ast]
+      root_ops_used = [check, baseline, impact, audit, lift, graph, fmt, passes, dump_ast]
     }
 
     cap.enforce @offline_sandbox {

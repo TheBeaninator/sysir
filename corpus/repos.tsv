@@ -1,4 +1,4 @@
-# Public GitHub test-app corpus for `sysir lift` + `sysir check --rules examples/org-rules.sysir`
+# Public GitHub test-app corpus for `sysir lift` + `sysir check` + `sysir baseline`
 # Columns (tab-separated): name	repo_url	expected_codes (comma-separated, or "clean")
 ripgrep	https://github.com/BurntSushi/ripgrep.git	clean
 caddy-dist	https://github.com/caddyserver/dist.git	clean
@@ -7,3 +7,10 @@ k8s-boutique	https://github.com/GoogleCloudPlatform/microservices-demo.git	clean
 terragoat	https://github.com/bridgecrewio/terragoat.git	ORG003
 watchtower	https://github.com/containrrr/watchtower.git	ORG002
 kubernetes-goat	https://github.com/madhuakula/kubernetes-goat.git	ORG002
+java-petclinic	https://github.com/spring-projects/spring-petclinic.git	clean
+java-webgoat	https://github.com/WebGoat/WebGoat.git	JVM001,JVM002
+java-junit4	https://github.com/junit-team/junit4.git	JVM002
+scala-scalatra	https://github.com/scalatra/scalatra.git	clean
+scala-finagle	https://github.com/twitter/finagle.git	JVM002
+clj-ring	https://github.com/ring-clojure/ring.git	clean
+clj-leiningen	https://github.com/technomancy/leiningen.git	JVM001,JVM002

@@ -1,0 +1,19 @@
+// Policy rule pack for modernizing legacy Java, Scala, and Clojure applications.
+// Use with: `sysir lift <repo> | sysir baseline --rules examples/jvm-legacy-rules.sysir - > legacy.sysir`
+module @jvm_legacy_policy {
+  policy.rule @no_shell_exec {
+    code = "JVM001",
+    match_op = "deploy.unit",
+    forbid_effect = !eff.shell,
+    message = "legacy service shells out via Runtime.exec / ProcessBuilder / scala.sys.process / clojure.java.shell",
+    help = "replace shell invocation with typed library calls or an explicit sandboxed tool boundary"
+  }
+
+  policy.rule @no_unsafe_deser_or_eval {
+    code = "JVM002",
+    match_op = "deploy.unit",
+    forbid_effect = !eff.fileless_exec,
+    message = "legacy service uses unsafe deserialization (ObjectInputStream.readObject) or dynamic eval/ScriptEngine",
+    help = "replace Java serialization / load-string / ScriptEngine with a typed schema parser (JSON/Protobuf/EDN)"
+  }
+}
